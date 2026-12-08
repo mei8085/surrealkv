@@ -1181,6 +1181,29 @@ The manifest tracks the durable state of the LSM tree:
 
 During recovery, SurrealKV only replays WALs with `id >= min_wal_number`. Older WALs contain data that is already in SSTables and can be safely deleted.
 
+### Manifest Integrity
+
+A manifest is the only record of which SSTables belong to the database, so a manifest that
+silently decodes to a different state (a flipped table id, a changed version field, a cut-off
+file that still parses) would open the database as a different one. Files written by this
+version therefore carry an integrity envelope:
+
+```
+magic (16) | payload_len (u64) | crc32 of payload (u64) | payload | magic (16)
+```
+
+The leading magic marks the layout; the payload (version, counters, levels, snapshots) is
+checksummed, and the trailing magic makes truncation fail even when the surviving prefix would
+decode. Opening refuses a manifest whose envelope, length or checksum does not match, with
+`Error::ManifestCorruption`, and does not write to or replace the file. Because the check
+decides from the magic rather than from the version field, damage cannot turn a protected
+manifest into a valid older one. Bytes that follow the last snapshot are refused too, so a file
+that was spliced is not read as its prefix.
+
+Manifests written before this envelope have no magic and are decoded as their bare payload, so
+older databases open unchanged; the next write protects them. The check adds a checksum over
+bytes the open already reads, so opening a healthy database costs no measurable extra time.
+
 ### Orphan File Cleanup
 
 After recovery, the database may contain orphaned files:

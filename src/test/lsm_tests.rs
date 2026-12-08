@@ -25,6 +25,14 @@ fn create_temp_directory() -> TempDir {
 	TempDir::new("test").unwrap()
 }
 
+/// The payload of a manifest written by this version, with its integrity envelope removed.
+fn manifest_payload(data: &[u8]) -> &[u8] {
+	let header = crate::levels::MANIFEST_INTEGRITY_HEADER_LEN;
+	let trailer = crate::levels::MANIFEST_INTEGRITY_TRAILER_LEN;
+	assert!(data.len() >= header + trailer, "the file is smaller than its integrity envelope");
+	&data[header..data.len() - trailer]
+}
+
 /// Creates test options with common defaults, allowing customization of
 /// specific fields
 fn create_test_options(path: PathBuf, customizations: impl FnOnce(&mut Options)) -> Arc<Options> {
@@ -5843,22 +5851,25 @@ async fn test_recovery_detects_corrupt_log_number() {
 		// Manifest format is: {path}/manifest/{id:020}.manifest
 		let manifest_path = path.join("manifest").join("00000000000000000000.manifest");
 
-		// Read the existing manifest
+		// Read the existing manifest and open its integrity envelope, so that the edited
+		// payload still passes the checksum: this exercises the semantic check, not it.
 		let data = std::fs::read(&manifest_path).expect("Failed to read manifest");
+		let payload = manifest_payload(&data);
 
-		// Create corrupted manifest with log_number = 999999 (way beyond any WAL)
+		// Create corrupted payload with log_number = 999999 (way beyond any WAL)
 		let mut corrupted = Vec::new();
 		// Copy version (u16)
-		corrupted.extend_from_slice(&data[0..2]);
+		corrupted.extend_from_slice(&payload[0..2]);
 		// Copy next_table_id (u64)
-		corrupted.extend_from_slice(&data[2..10]);
+		corrupted.extend_from_slice(&payload[2..10]);
 		// Write corrupted log_number (u64) - set to 999999
 		corrupted.extend_from_slice(&999999u64.to_be_bytes());
-		// Copy rest of the file (last_sequence and beyond)
-		corrupted.extend_from_slice(&data[18..]);
+		// Copy rest of the payload (last_sequence and beyond)
+		corrupted.extend_from_slice(&payload[18..]);
 
 		// Write corrupted manifest
-		std::fs::write(&manifest_path, &corrupted).expect("Failed to write corrupted manifest");
+		std::fs::write(&manifest_path, crate::levels::wrap_manifest_payload(&corrupted))
+			.expect("Failed to write corrupted manifest");
 	}
 
 	// Phase 3: Try to open the database - should fail with ManifestCorruption
@@ -5963,14 +5974,16 @@ async fn test_recovery_detects_corrupt_log_number_multiple_wals() {
 	{
 		let manifest_path = path.join("manifest").join("00000000000000000000.manifest");
 		let data = std::fs::read(&manifest_path).expect("Failed to read manifest");
+		let payload = manifest_payload(&data);
 
 		let mut corrupted = Vec::new();
-		corrupted.extend_from_slice(&data[0..2]); // version (u16)
-		corrupted.extend_from_slice(&data[2..10]); // next_table_id (u64)
+		corrupted.extend_from_slice(&payload[0..2]); // version (u16)
+		corrupted.extend_from_slice(&payload[2..10]); // next_table_id (u64)
 		corrupted.extend_from_slice(&(max_wal + 100).to_be_bytes()); // corrupted log_number
-		corrupted.extend_from_slice(&data[18..]); // rest of file
+		corrupted.extend_from_slice(&payload[18..]); // rest of the payload
 
-		std::fs::write(&manifest_path, &corrupted).expect("Failed to write corrupted manifest");
+		std::fs::write(&manifest_path, crate::levels::wrap_manifest_payload(&corrupted))
+			.expect("Failed to write corrupted manifest");
 	}
 
 	// Phase 4: Try to open - should fail with ManifestCorruption

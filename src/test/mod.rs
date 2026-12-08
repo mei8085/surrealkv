@@ -63,6 +63,8 @@ pub mod level_tests;
 #[cfg(test)]
 pub mod lsm_tests;
 #[cfg(test)]
+pub mod manifest_integrity_tests;
+#[cfg(test)]
 pub mod manifest_missing_tests;
 #[cfg(test)]
 pub mod manifest_tests;

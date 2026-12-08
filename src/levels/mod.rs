@@ -97,6 +97,32 @@ fn count_files_with_extension(dir: &Path, extension: &str) -> Result<usize> {
 /// Current manifest format version
 pub const MANIFEST_FORMAT_VERSION_V1: u16 = 1;
 
+/// The magic at both ends of a manifest written by this version.
+///
+/// A manifest written before integrity protection starts with the format
+/// version, `0x00 0x01`, which these bytes cannot be mistaken for, so the two
+/// layouts are told apart by the magic rather than by the version field. A
+/// corrupted version field can therefore never turn a protected manifest into
+/// a valid older one.
+const MANIFEST_INTEGRITY_MAGIC: &[u8; 16] = b"SKV-MANIFEST-v1\0";
+/// Bytes before the payload: the leading magic, its length and its checksum.
+pub(crate) const MANIFEST_INTEGRITY_HEADER_LEN: usize =
+	MANIFEST_INTEGRITY_MAGIC.len() + size_of::<u64>() * 2;
+
+/// Bytes after the payload: the trailing magic.
+pub(crate) const MANIFEST_INTEGRITY_TRAILER_LEN: usize = MANIFEST_INTEGRITY_MAGIC.len();
+
+/// The bytes a protected manifest holds besides its payload.
+const MANIFEST_INTEGRITY_OVERHEAD: usize =
+	MANIFEST_INTEGRITY_HEADER_LEN + MANIFEST_INTEGRITY_TRAILER_LEN;
+
+/// Test-only: wraps a bare manifest payload in the integrity envelope, so a test can change a
+/// field and still have the checksum cover the result. Healthy files are written with this too.
+#[cfg(test)]
+pub(crate) fn wrap_manifest_payload(payload: &[u8]) -> Vec<u8> {
+	DecodedManifest::wrap(payload)
+}
+
 /// Snapshot information stored in the manifest
 #[derive(Debug, Clone)]
 pub(crate) struct SnapshotInfo {
@@ -219,7 +245,100 @@ struct DecodedManifest {
 }
 
 impl DecodedManifest {
+	/// Splits a manifest file into the payload that the format decodes, refusing bytes that were
+	/// changed after they were written.
+	///
+	/// A manifest written by this version is wrapped in an integrity envelope:
+	///
+	/// ```text
+	/// magic (16) | payload_len (u64) | crc32 of payload (u64) | payload | magic (16)
+	/// ```
+	///
+	/// The leading magic marks the layout before the version field is read, and the trailing one
+	/// makes a cut-off file fail even when its prefix still decodes. Both are covered by the
+	/// checksum, as is the length. Any bit of the file that changes therefore fails the open
+	/// rather than being read as some other, still well-formed version.
+	///
+	/// A file without the leading magic is one written by an older version and is decoded as its
+	/// bare payload, so older databases keep opening. A file that ends with the magic but does
+	/// not start with it is a protected manifest whose header was damaged, which is refused
+	/// rather than read through the older format.
 	fn decode(data: Vec<u8>) -> Result<Self> {
+		if let Some(rest) = data.strip_prefix(MANIFEST_INTEGRITY_MAGIC) {
+			let payload = Self::unwrap(&data, rest)?;
+			return Self::decode_payload(payload);
+		}
+		if data.len() >= MANIFEST_INTEGRITY_TRAILER_LEN
+			&& data[data.len() - MANIFEST_INTEGRITY_TRAILER_LEN..] == *MANIFEST_INTEGRITY_MAGIC
+		{
+			return Err(Error::ManifestCorruption(
+				"the integrity header of the manifest is damaged".into(),
+			));
+		}
+		Self::decode_payload(&data)
+	}
+
+	/// Checks the envelope of a protected manifest and returns the payload it holds. `rest` is
+	/// `data` after the leading magic.
+	fn unwrap<'a>(data: &[u8], rest: &'a [u8]) -> Result<&'a [u8]> {
+		const MAGIC: usize = MANIFEST_INTEGRITY_MAGIC.len();
+		const HEADER_LEN: usize = MANIFEST_INTEGRITY_HEADER_LEN;
+		const TRAILER_LEN: usize = MANIFEST_INTEGRITY_TRAILER_LEN;
+
+		if data.len() < HEADER_LEN + TRAILER_LEN {
+			return Err(Error::ManifestCorruption(format!(
+				"integrity envelope needs at least {} bytes, found {}",
+				HEADER_LEN + TRAILER_LEN,
+				data.len()
+			)));
+		}
+
+		let payload_len = u64::from_be_bytes(rest[0..8].try_into().expect("eight bytes"));
+		let stored_crc = u64::from_be_bytes(rest[8..16].try_into().expect("eight bytes"));
+
+		let out_of_range =
+			|| Error::ManifestCorruption(format!("payload length {payload_len} is out of range"));
+		let payload_len = usize::try_from(payload_len).map_err(|_| out_of_range())?;
+		let expected_len = HEADER_LEN
+			.checked_add(payload_len)
+			.and_then(|len| len.checked_add(TRAILER_LEN))
+			.ok_or_else(out_of_range)?;
+		if data.len() != expected_len {
+			return Err(Error::ManifestCorruption(format!(
+				"file is {} bytes, its integrity envelope says {expected_len}",
+				data.len()
+			)));
+		}
+
+		let payload = &rest[MAGIC..rest.len() - TRAILER_LEN];
+		let crc = crc32fast::hash(payload) as u64;
+		if crc != stored_crc {
+			return Err(Error::ManifestCorruption(format!(
+				"integrity checksum mismatch: stored {stored_crc:#x}, computed {crc:#x}"
+			)));
+		}
+
+		let trailer = &data[data.len() - TRAILER_LEN..];
+		if trailer != MANIFEST_INTEGRITY_MAGIC {
+			return Err(Error::ManifestCorruption("integrity trailer magic is damaged".into()));
+		}
+
+		Ok(payload)
+	}
+
+	/// Wraps a payload in the integrity envelope that `decode` verifies.
+	fn wrap(payload: &[u8]) -> Vec<u8> {
+		let mut data = Vec::with_capacity(payload.len() + MANIFEST_INTEGRITY_OVERHEAD);
+		data.extend_from_slice(MANIFEST_INTEGRITY_MAGIC);
+		data.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+		data.extend_from_slice(&(crc32fast::hash(payload) as u64).to_be_bytes());
+		data.extend_from_slice(payload);
+		data.extend_from_slice(MANIFEST_INTEGRITY_MAGIC);
+		data
+	}
+
+	/// Decodes the payload of a manifest, protected or not.
+	fn decode_payload(data: &[u8]) -> Result<Self> {
 		let mut level_manifest = Cursor::new(data);
 
 		// Read versioned manifest format
@@ -265,6 +384,15 @@ impl DecodedManifest {
 			level_manifest.read_exact(&mut snapshot_bytes)?;
 			let snapshot = SnapshotInfo::decode(&snapshot_bytes)?;
 			snapshots.push(snapshot);
+		}
+
+		// Bytes after the last snapshot are unexplained: a protected manifest would have stopped
+		// at its trailer, so they belong to a file that was changed or spliced.
+		let mut trailing = [0u8; 1];
+		if level_manifest.read_exact(&mut trailing).is_ok() {
+			return Err(Error::ManifestCorruption(
+				"the manifest has bytes after its last snapshot".into(),
+			));
 		}
 
 		Ok(Self {
@@ -877,6 +1005,11 @@ pub(crate) fn write_manifest_to_disk(manifest: &LevelManifest) -> Result<()> {
 		buf.extend_from_slice(&(snapshot_bytes.len() as u32).to_be_bytes());
 		buf.extend_from_slice(&snapshot_bytes);
 	}
+
+	// Everything above is the payload; the envelope lets the open tell a manifest from bytes
+	// that were changed after it was written, and tells it apart from the bare payload of an
+	// older version's file.
+	let buf = DecodedManifest::wrap(&buf);
 
 	replace_file_content(&manifest.path, &buf)?;
 	tracing::debug!("Manifest written successfully to {:?}", manifest.path);
