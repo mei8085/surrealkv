@@ -60,6 +60,7 @@ pub use crate::error::{
 	WriteStallReason,
 };
 pub use crate::lsm::{Tree, TreeBuilder};
+pub use crate::wal::WalRecoveryReport;
 pub use crate::stall::WriteStallInfo;
 #[doc(hidden)]
 pub use crate::tde::{BlockCipher, CipherSuite, KeyManager, SoftwareKeyManager};
@@ -196,12 +197,31 @@ pub enum VLogChecksumLevel {
 /// WAL recovery mode to control consistency guarantees during crash recovery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WalRecoveryMode {
-	/// Attempt automatic repair of corrupted WAL segments and retry replay.
+	/// Accept only a proven incomplete write at the end of the newest (active)
+	/// WAL segment: its torn tail is trimmed (and the original quarantined).
+	///
+	/// Corruption in the interior of a segment — damage with intact records
+	/// after it — or any damage in a sealed/older segment is refused: the
+	/// database fails to open and every WAL file is left byte-for-byte as it
+	/// was, so no confirmed write after the damage point is silently dropped.
 	#[default]
-	TolerateCorruptedWithRepair,
+	TolerateTornTail,
 
-	/// Fail immediately on any WAL corruption (no repair attempted).
+	/// Fail immediately on any WAL corruption (no trimming or repair attempted,
+	/// and no file is modified).
 	AbsoluteConsistency,
+
+	/// Explicitly salvage the valid prefix before the first corruption in any
+	/// segment, discarding every intact record after the damage point. The
+	/// original segment is quarantined (copied to a `*.wal.corrupt` file) and
+	/// the segment is truncated in place to the last valid offset.
+	SalvageValidPrefix,
+
+	/// Backward-compatible name for [`WalRecoveryMode::SalvageValidPrefix`]:
+	/// the old automatic repair that rewrote a segment to its valid prefix.
+	/// New code should prefer [`WalRecoveryMode::TolerateTornTail`] (the
+	/// default) or [`WalRecoveryMode::SalvageValidPrefix`].
+	TolerateCorruptedWithRepair,
 }
 
 #[derive(Clone)]

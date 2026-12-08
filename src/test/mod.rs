@@ -122,6 +122,8 @@ pub mod wal_stale_rounds_tests;
 pub mod wal_tests;
 #[cfg(test)]
 pub mod wal_torn_tail_tests;
+#[cfg(test)]
+pub mod wal_acceptance_tests;
 
 /// Collects all (key, value) pairs from an LSMIterator into a Vec
 /// Assumes iterator is already positioned (e.g., after seek_first or seek)

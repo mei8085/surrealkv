@@ -80,6 +80,7 @@ pub(crate) struct Reader {
 
 impl Reader {
 	/// Creates a new Reader from a File with default settings.
+	#[allow(dead_code)]
 	pub(crate) fn new(file: File) -> Self {
 		Self::with_options(file, None, 0)
 	}

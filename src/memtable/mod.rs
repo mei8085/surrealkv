@@ -297,6 +297,11 @@ impl MemTable {
 	///
 	/// # Arguments
 	/// * `batch` - The batch of operations to apply
+	///
+	/// The live commit pipeline and WAL recovery use the move-based
+	/// [`MemTable::add_owned`]; this cloning variant is retained for the
+	/// in-crate memtable/recovery tests.
+	#[allow(dead_code)]
 	pub(crate) fn add(&self, batch: &Batch) -> Result<()> {
 		let needed = batch.memtable_size_estimate();
 		self.try_reserve(needed)?;

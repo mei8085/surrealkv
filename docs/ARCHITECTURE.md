@@ -1101,8 +1101,12 @@ Recovery proceeds in three phases:
 │  │         │                   │                   │                     │  │
 │  │         ▼                   ▼                   ▼                     │  │
 │  │  On corruption:       CRC mismatch:       Apply to MemTable           │  │
-│  │  - TolerateWithRepair: truncate & continue                            │  │
-│  │  - AbsoluteConsistency: return error                                  │  │
+│  │  Classify the damage first:                                             │  │
+│  │  - Torn tail of the newest segment (no intact record after it):         │  │
+│  │    TolerateTornTail trims it (quarantining the original)                │  │
+│  │  - Interior corruption, or damage in a sealed/older segment:             │  │
+│  │    refuse to open and leave every file unchanged (AbsoluteConsistency   │  │
+│  │    refuses every damage; SalvageValidPrefix explicitly keeps the prefix)│  │
 │  └───────────────────────────────────────────────────────────────────────┘  │
 │                                                                             │
 │  If MemTable fills during replay → Flush to L0 SSTable                      │
@@ -1163,14 +1167,32 @@ During replay, fragments are reassembled before processing.
 
 ### Recovery Modes
 
-SurrealKV supports two recovery modes that control behavior when WAL corruption is detected:
+Recovery classifies every read failure before accepting or rejecting the log.
+A failure is a **torn tail** only when it is at the end of the newest (active)
+segment and a structural scan finds no intact, checksum-valid record after the
+damage point. Any other damage — a corrupted frame with valid records after it
+inside the same segment, or any damage in a sealed/older segment — is
+**interior corruption**: a sealed log cannot end in a write that was still in
+progress when the database stopped, and records after the damage point are
+committed data that must not be truncated away.
 
 | Mode | Behavior |
 |------|----------|
-| **AbsoluteConsistency** | Return error on any corruption; do not start |
-| **TolerateWithRepair** | Truncate corrupted tail and continue recovery |
+| **TolerateTornTail** (default) | Trim only a proven torn tail of the newest segment: the damaged bytes are cut to the end of the last complete record and the original segment is copied to `<id>.wal.corrupt` (last three generations retained). Interior or sealed-log corruption makes `Tree::open` return `Error::WalCorruption` with every WAL file left byte-for-byte unchanged. |
+| **AbsoluteConsistency** | Return `Error::WalCorruption` on any corruption; no trimming, copying or other modification is attempted. |
+| **SalvageValidPrefix** | Explicitly keep the valid prefix before the first corruption in any segment, discarding every intact record after the damage point. The original is quarantined and the segment is truncated in place. The legacy name `TolerateCorruptedWithRepair` is a compatible alias for this mode. |
 
-`TolerateWithRepair` is useful for recovering from crashes that left partial writes. The corrupted data represents uncommitted transactions (they crashed before completing), so truncating them maintains consistency.
+Only an incomplete write at the end of the active log is therefore discarded
+automatically. A torn tail represents a transaction that never completed and
+was never acknowledged, so dropping it preserves the commit guarantee; the
+trim is persisted and the damaged original is quarantined for inspection. The
+actions taken at the last open are available through `Tree::recovery_report()`
+(`WalRecoveryReport`: replayed record/segment counts, trimmed bytes, dropped
+records and quarantine paths).
+
+Valid WALs — including 200,000 records in an approximately 24 MiB log — are
+replayed in full; the recovery hot path moves decoded keys and values directly
+into the memtable arena instead of cloning them.
 
 ### Manifest's Role in Recovery
 

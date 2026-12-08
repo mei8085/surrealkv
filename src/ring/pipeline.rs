@@ -1413,9 +1413,10 @@ impl CommitPipeline {
 	///   segment, recovery decides their outcome, and a commit that returned an error can take
 	///   effect when the database is next opened;
 	/// - the segment that failed stays on disk until the memtables tagged with it are flushed. A
-	///   crash can leave it damaged while later segments hold acknowledged commits, which
-	///   `WalRecoveryMode::AbsoluteConsistency` refuses to open, as it refuses a damaged last
-	///   segment;
+	///   crash can leave it damaged while later segments hold acknowledged commits: it is a
+	///   sealed/older segment, so the default `WalRecoveryMode::TolerateTornTail` (like
+	///   `WalRecoveryMode::AbsoluteConsistency`) refuses to open and leaves the files unchanged;
+	///   only a proven incomplete write at the end of the newest segment is trimmed;
 	/// - a disk that keeps failing makes new segments at a bounded rate, at most one per
 	///   `FLUSH_RETRY_MAX`, and none is removed before a later flush passes its number.
 	async fn heal_wal(&self, epoch: u64) -> Result<()> {

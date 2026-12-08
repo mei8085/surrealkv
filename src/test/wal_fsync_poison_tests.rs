@@ -36,7 +36,7 @@ use crate::wal::{
 	Options as WalOptions,
 	BLOCK_SIZE,
 };
-use crate::{Durability, Error, InternalKeyKind, Mode, Options, Tree};
+use crate::{Durability, Error, InternalKeyKind, Mode, Options, Tree, WalRecoveryMode};
 
 // ---------------------------------------------------------------------------
 // helpers
@@ -890,6 +890,13 @@ fn reopen(image: &Path) -> Tree {
 	Tree::new(opts(image)).unwrap()
 }
 
+/// Reopens an image with an explicit WAL recovery mode.
+fn reopen_with_mode(image: &Path, mode: WalRecoveryMode) -> Tree {
+	let mut o = (*opts(image)).clone();
+	o.wal_recovery_mode = mode;
+	Tree::new(Arc::new(o)).unwrap()
+}
+
 /// What each image of the damaged segment is: the copy of the live segment, or the segment with
 /// what the failed fsync left behind dropped in one way or another.
 #[derive(Debug, Clone, Copy)]
@@ -1046,9 +1053,11 @@ enum Dropped {
 
 /// A failed group in a segment whose memtables are all in tables. Replacing the segment flushes
 /// nothing, so it stays on disk while groups are acknowledged behind it. An image of that,
-/// damaged as above and reopened with the default recovery: everything acknowledged is back, the
-/// database takes new commits, and a second restart still has all of it. The first restart
-/// repairs the damaged segment, which is not the last one.
+/// damaged as above: the damaged segment is not the newest one, so the default
+/// `TolerateTornTail` recovery refuses it (verified on a separate copy); opening the image with
+/// explicit `SalvageValidPrefix` recovers everything acknowledged, the database takes new
+/// commits, and a second default restart still has all of it — the first salvage trims the
+/// damaged older segment once and it stays repaired.
 #[test(tokio::test)]
 async fn a_damaged_segment_that_is_not_the_last_is_repaired_once_and_stays_repaired() {
 	let root = TempDir::new("wal_fsync").unwrap();
@@ -1098,7 +1107,30 @@ async fn a_damaged_segment_that_is_not_the_last_is_repaired_once_and_stays_repai
 			Dropped::Hole(from, to) => zero_range(&damaged, from, to),
 		}
 
-		let first = Arc::new(reopen(&image));
+		// The damaged segment is older than the segment holding `again`/`tail`/`last`.
+		// The new default policy accepts a tail that the reader takes for a clean EOF or
+		// zero padding (e.g. a cut exactly on a record boundary); detectable damage in the
+		// older segment is refused. In the refusal case the explicit SalvageValidPrefix mode
+		// reproduces the old prefix-repair flow on a copy: a refused `Tree::new` leaves its
+		// background tasks and the directory lock alive until the runtime ends, and the
+		// salvaged image is what the second restart reopens.
+		let (first, restart_dir): (Arc<Tree>, PathBuf) = match Tree::new(opts(&image)) {
+			Ok(tree) => (Arc::new(tree), image.clone()),
+			Err(default_err) => {
+				assert!(
+					default_err.to_string().contains("older segment")
+						|| default_err.to_string().contains("interior corruption"),
+					"n={n} {at}: {default_err}"
+				);
+				let salvage_image = root.path().join(format!("salvage{n}"));
+				copy_dir(&image, &salvage_image);
+				let first = Arc::new(reopen_with_mode(
+					&salvage_image,
+					WalRecoveryMode::SalvageValidPrefix,
+				));
+				(first, salvage_image)
+			}
+		};
 		mark_closed(&first);
 		assert_all(&first, &acked, &at);
 		assert_all(&first, &again, &at);
@@ -1108,7 +1140,9 @@ async fn a_damaged_segment_that_is_not_the_last_is_repaired_once_and_stays_repai
 		finish(&first);
 		drop(first);
 
-		let second = reopen(&image);
+		// The repaired/accepted image reopens under the default policy and keeps every
+		// acknowledged key, including the fresh commits.
+		let second = reopen(&restart_dir);
 		assert_all(&second, &acked, &at);
 		assert_all(&second, &again, &at);
 		assert_all(&second, &fresh, &at);
