@@ -18,6 +18,81 @@ pub(crate) const FLUSH_RETRY_MIN: Duration = Duration::from_millis(50);
 /// The longest wait between two attempts at a memtable flush.
 pub(crate) const FLUSH_RETRY_MAX: Duration = Duration::from_secs(2);
 
+/// Runs a piece of blocking flush or compaction work off the runtime's worker threads. A flush
+/// or compaction spends its time in file writes and fsyncs: on a runtime with few worker
+/// threads, running it inline would leave no worker to poll the writers stalled on the write
+/// stall controller, so the stall could never clear.
+#[cfg(not(target_arch = "wasm32"))]
+async fn run_blocking<F, R>(f: F) -> R
+where
+	F: FnOnce() -> R + Send + 'static,
+	R: Send + 'static,
+{
+	match tokio::task::spawn_blocking(f).await {
+		Ok(value) => value,
+		Err(join_error) => std::panic::resume_unwind(join_error.into_panic()),
+	}
+}
+
+/// There is no blocking pool on wasm32, so the work runs inline, as it did before.
+#[cfg(target_arch = "wasm32")]
+async fn run_blocking<F, R>(f: F) -> R
+where
+	F: FnOnce() -> R + Send + 'static,
+	R: Send + 'static,
+{
+	f()
+}
+
+/// The outcome of one memtable flush round, decided entirely from synchronous calls so it can be
+/// produced on a blocking thread.
+enum FlushOutcome {
+	/// A flush round finished (a memtable was written, or the queue was already empty).
+	/// `more` says whether immutable memtables are still queued afterwards.
+	Ok { more: bool },
+	/// A transient failure: the memtable stays queued and the flush must be retried.
+	Retry,
+	/// A fatal failure, or one on a database a commit group stopped: the task must give up.
+	Fatal,
+}
+
+/// Flushes one immutable memtable and classifies the result.
+fn flush_one(core: &dyn CompactionOperations) -> FlushOutcome {
+	match core.compact_memtable() {
+		Ok(()) => {
+			// A flush that succeeds ends the failure of the one before it. This only removes the
+			// error of the flush reason: a failed commit group's error has another reason and lives
+			// in `commit_group_stop`, which nothing recovers, so the database stays stopped.
+			core.error_handler().recover(BackgroundErrorReason::MemtablaFlush);
+			FlushOutcome::Ok {
+				more: core.has_pending_immutables(),
+			}
+		}
+		Err(e) => {
+			// A flush the core refuses because a commit group stopped the database is not a new
+			// flush failure: it records nothing and ends the round, leaving the queued memtables
+			// for recovery. Recording it would leave an error nothing can end while the stop lasts.
+			if core.error_handler().commit_group_error().is_some() {
+				return FlushOutcome::Fatal;
+			}
+			let severity =
+				core.error_handler().set_error(e, BackgroundErrorReason::MemtablaFlush);
+			if severity >= ErrorSeverity::FatalError {
+				FlushOutcome::Fatal
+			} else {
+				FlushOutcome::Retry
+			}
+		}
+	}
+}
+
+/// Runs one level compaction and reports whether the levels are still over their thresholds.
+fn compact_one(core: &dyn CompactionOperations, opts: &Arc<Options>) -> crate::Result<bool> {
+	let strategy: Arc<dyn CompactionStrategy> = Arc::new(Strategy::from_options(Arc::clone(opts)));
+	core.compact(strategy)?;
+	Ok(core.has_pending_compaction())
+}
+
 /// Manages background tasks for the LSM tree
 pub(crate) struct TaskManager {
 	/// Flag to signal tasks to stop
@@ -28,6 +103,14 @@ pub(crate) struct TaskManager {
 
 	/// Notification for level compaction task
 	level_notify: Arc<Notify>,
+
+	/// Set by every memtable wake-up and cleared once the task parks, so a wake-up that arrives
+	/// while the flush task is running is remembered and not lost.
+	memtable_pending: Arc<AtomicBool>,
+
+	/// Set by every level wake-up and cleared once the task parks, so a wake-up that arrives
+	/// while the compaction task is running is remembered and not lost.
+	level_pending: Arc<AtomicBool>,
 
 	/// Flag indicating if memtable compaction is running
 	memtable_running: Arc<AtomicBool>,
@@ -57,6 +140,8 @@ impl TaskManager {
 		let stop_flag = Arc::new(AtomicBool::new(false));
 		let memtable_notify = Arc::new(Notify::new());
 		let level_notify = Arc::new(Notify::new());
+		let memtable_pending = Arc::new(AtomicBool::new(false));
+		let level_pending = Arc::new(AtomicBool::new(false));
 		let memtable_running = Arc::new(AtomicBool::new(false));
 		let level_running = Arc::new(AtomicBool::new(false));
 		let task_handles = Mutex::new(Some(Vec::new()));
@@ -66,15 +151,21 @@ impl TaskManager {
 			let core = Arc::clone(&core);
 			let stop_flag = Arc::clone(&stop_flag);
 			let notify = Arc::clone(&memtable_notify);
+			let pending = Arc::clone(&memtable_pending);
 			let running = Arc::clone(&memtable_running);
 			let level_notify = Arc::clone(&level_notify);
 			let write_stall = Arc::clone(&write_stall);
 
 			let handle = tokio::spawn(async move {
-				let error_handler = core.error_handler();
 				'task: loop {
-					// Wait for notification
-					notify.notified().await;
+					// Park only when no wake-up was recorded while the previous round ran. The
+					// swap consumes the flag for this iteration: a wake-up that arrives while the
+					// inner loop is draining the queue only starts another round if it is still
+					// set once the drain finishes, and an empty extra wake-up never re-runs a
+					// flush whose queue is already gone.
+					if !pending.swap(false, Ordering::AcqRel) {
+						notify.notified().await;
+					}
 
 					if stop_flag.load(Ordering::SeqCst) {
 						break;
@@ -83,44 +174,48 @@ impl TaskManager {
 					running.store(true, Ordering::SeqCst);
 					tracing::debug!("Memtable flush task starting");
 
-					// Flush ALL pending immutable memtables in a loop
-					let mut flush_count = 0;
+					// Flush ALL pending immutable memtables in a loop. Every flush round runs on a
+					// blocking thread so its file writes and fsyncs never tie up a runtime worker
+					// the stalled writers need.
+					let mut flush_count = 0u32;
 					let mut retry_wait = FLUSH_RETRY_MIN;
+					// Set when a flush fails for good: the round ends and the wake it recorded is
+					// discarded, so nothing retries a fatal failure until an explicit later wake.
+					let mut fatal = false;
 					loop {
-						match core.compact_memtable() {
-							Ok(()) => {
+						let block_core = Arc::clone(&core);
+						let outcome =
+							run_blocking(move || flush_one(block_core.as_ref())).await;
+						match outcome {
+							FlushOutcome::Ok { more } => {
 								flush_count += 1;
 								retry_wait = FLUSH_RETRY_MIN;
-								// A flush that succeeds ends the failure of the one before it
-								error_handler.recover(BackgroundErrorReason::MemtablaFlush);
+								// `flush_one` ended the failure of the flush before it when allowed.
 								write_stall.signal_work_done();
-								// Check if there are more immutables to flush
-								if !core.has_pending_immutables() {
+								if !more {
 									break;
 								}
 							}
-							Err(e) => {
-								tracing::error!("Memtable compaction task error: {e:?}");
-								let severity = error_handler
-									.set_error(e, BackgroundErrorReason::MemtablaFlush);
-								// A database a commit group stopped refuses every flush for good,
-								// so there is nothing to retry.
-								if severity >= ErrorSeverity::FatalError
-									|| error_handler.commit_group_error().is_some()
-								{
-									write_stall.signal_shutdown();
-									break;
-								}
+							FlushOutcome::Retry => {
+								tracing::error!("Memtable compaction task error: retrying");
 								// The memtable stays queued and the manifest is as it was,
 								// so the flush is run again until it succeeds. Commits fail
 								// meanwhile, and the writers stalled on it are let go.
 								write_stall.signal_failure();
-								let _ = tokio::time::timeout(retry_wait, notify.notified()).await;
+								let _ =
+									tokio::time::timeout(retry_wait, notify.notified()).await;
 								if stop_flag.load(Ordering::SeqCst) {
 									running.store(false, Ordering::SeqCst);
 									break 'task;
 								}
 								retry_wait = (retry_wait * 2).min(FLUSH_RETRY_MAX);
+							}
+							FlushOutcome::Fatal => {
+								// A database a commit group stopped refuses every flush for good,
+								// so there is nothing to retry.
+								write_stall.signal_shutdown();
+								fatal = true;
+								break;
 							}
 						}
 					}
@@ -137,6 +232,16 @@ impl TaskManager {
 					}
 
 					running.store(false, Ordering::SeqCst);
+					if stop_flag.load(Ordering::SeqCst) {
+						break;
+					}
+					if fatal {
+						// Clear the wake the fatal round itself recorded so it does not re-run on
+						// the next loop; park until a fresh, explicit wake arrives.
+						pending.store(false, Ordering::Release);
+					}
+					// Loop back: the swap at the top decides whether a wake-up recorded during the
+					// drain starts another round.
 				}
 			});
 			task_handles.lock().unwrap().as_mut().unwrap().push(handle);
@@ -147,13 +252,16 @@ impl TaskManager {
 			let core = Arc::clone(&core);
 			let stop_flag = Arc::clone(&stop_flag);
 			let notify = Arc::clone(&level_notify);
+			let pending = Arc::clone(&level_pending);
 			let running = Arc::clone(&level_running);
 			let write_stall = Arc::clone(&write_stall);
 
 			let handle = tokio::spawn(async move {
 				loop {
-					// Wait for notification
-					notify.notified().await;
+					// Park only when no wake-up was recorded while the previous round ran.
+					if !pending.swap(false, Ordering::AcqRel) {
+						notify.notified().await;
+					}
 
 					if stop_flag.load(Ordering::SeqCst) {
 						break;
@@ -162,16 +270,38 @@ impl TaskManager {
 					running.store(true, Ordering::SeqCst);
 					tracing::debug!("Level compaction task starting");
 
-					// Use leveled compaction strategy
-					let strategy: Arc<dyn CompactionStrategy> =
-						Arc::new(Strategy::from_options(Arc::clone(&opts)));
-					if let Err(e) = core.compact(strategy) {
-						tracing::error!("Level compaction task error: {e:?}");
-						core.error_handler().set_error(e, BackgroundErrorReason::Compaction);
-						write_stall.signal_shutdown();
-					} else {
+					// Keep compacting while the levels are over their thresholds. One compaction
+					// can leave L0 at or above the stall threshold (or push the next level over),
+					// and a wake-up that arrived while this task was running would otherwise be
+					// dropped: parking then leaves the writers stalled forever. Each compaction
+					// runs on a blocking thread so its fsyncs cannot starve the runtime workers.
+					loop {
+						let block_core = Arc::clone(&core);
+						let block_opts = Arc::clone(&opts);
+						let result = run_blocking(move || {
+							compact_one(block_core.as_ref(), &block_opts)
+						})
+						.await;
+						let more = match result {
+							Ok(more) => more,
+							Err(e) => {
+								tracing::error!("Level compaction task error: {e:?}");
+								core.error_handler().set_error(e, BackgroundErrorReason::Compaction);
+								write_stall.signal_shutdown();
+								break;
+							}
+						};
 						tracing::debug!("Level compaction completed successfully");
 						write_stall.signal_work_done();
+
+						// Drain the backlog before parking: another round is needed while a level
+						// is still over its thresholds. The pending flag is deliberately not part
+						// of this check: new work is constantly woken while writes flow, and only
+						// the strategy can say whether another compaction would move a table. A
+						// stop request always wins so `TaskManager::stop` does not wait on a drain.
+						if stop_flag.load(Ordering::SeqCst) || !more {
+							break;
+						}
 					}
 					running.store(false, Ordering::SeqCst);
 				}
@@ -183,6 +313,8 @@ impl TaskManager {
 			stop_flag,
 			memtable_notify,
 			level_notify,
+			memtable_pending,
+			level_pending,
 			memtable_running,
 			level_running,
 			task_handles,
@@ -190,17 +322,17 @@ impl TaskManager {
 	}
 
 	pub(crate) fn wake_up_memtable(&self) {
-		// Only notify if not already running
-		if !self.memtable_running.load(Ordering::Acquire) {
-			self.memtable_notify.notify_one();
-		}
+		// Record the wake-up whether or not the task is running: the task re-checks the flag
+		// before parking, so a signal that arrives mid-flush starts another round instead of
+		// being dropped by the `running` guard.
+		self.memtable_pending.store(true, Ordering::Release);
+		self.memtable_notify.notify_one();
 	}
 
 	pub(crate) fn wake_up_level(&self) {
-		// Only notify if not already running
-		if !self.level_running.load(Ordering::Acquire) {
-			self.level_notify.notify_one();
-		}
+		// See `wake_up_memtable`: a wake-up while the compaction task is busy is remembered.
+		self.level_pending.store(true, Ordering::Release);
+		self.level_notify.notify_one();
 	}
 
 	/// Test-only: ends the background tasks without waiting for them, the way a crash does, so
@@ -219,7 +351,11 @@ impl TaskManager {
 		// Set the stop flag to prevent new operations from starting
 		self.stop_flag.store(true, Ordering::SeqCst);
 
-		// Wake up any waiting tasks so they can check the stop flag and exit
+		// Wake up any waiting tasks so they can check the stop flag and exit. Setting the pending
+		// flags as well unblocks a task that is between rounds, where it may not be parked on the
+		// notification yet.
+		self.memtable_pending.store(true, Ordering::Release);
+		self.level_pending.store(true, Ordering::Release);
 		self.memtable_notify.notify_one();
 		self.level_notify.notify_one();
 
@@ -389,6 +525,10 @@ mod tests {
 		fn has_pending_immutables(&self) -> bool {
 			false // Mock always returns false (no immutables)
 		}
+
+		fn has_pending_compaction(&self) -> bool {
+			false
+		}
 	}
 
 	#[test(tokio::test(flavor = "multi_thread"))]
@@ -404,9 +544,9 @@ mod tests {
 		task_manager.wake_up_memtable();
 		time::sleep(Duration::from_millis(100)).await; // Allow time for task to complete
 
-		assert_eq!(core.memtable_compactions.load(Ordering::SeqCst), 1);
-		assert_eq!(core.level_compactions.load(Ordering::SeqCst), 1); // Level compaction should
-																	  // follow
+		assert!(core.memtable_compactions.load(Ordering::SeqCst) >= 1);
+		assert!(core.level_compactions.load(Ordering::SeqCst) >= 1); // Level compaction should
+																		// follow
 
 		task_manager.stop().await;
 	}
@@ -430,8 +570,10 @@ mod tests {
 		// Wait for all operations to complete
 		time::sleep(Duration::from_millis(300)).await;
 
-		assert_eq!(core.memtable_compactions.load(Ordering::SeqCst), 3);
-		assert_eq!(core.level_compactions.load(Ordering::SeqCst), 3); // Each memtable compaction
+		// Every wake-up runs at least one round; a wake-up that lands while a round is running
+		// starts one more instead of being dropped, so the counts are at least the wake-up count.
+		assert!(core.memtable_compactions.load(Ordering::SeqCst) >= 3);
+		assert!(core.level_compactions.load(Ordering::SeqCst) >= 3); // Each memtable compaction
 																	  // triggers a level compaction
 
 		task_manager.stop().await;
@@ -450,7 +592,7 @@ mod tests {
 		task_manager.wake_up_level();
 		time::sleep(Duration::from_millis(100)).await; // Allow time for task to complete
 
-		assert_eq!(core.level_compactions.load(Ordering::SeqCst), 1);
+		assert!(core.level_compactions.load(Ordering::SeqCst) >= 1);
 		assert_eq!(core.memtable_compactions.load(Ordering::SeqCst), 0); // Memtable should not be
 																		 // affected
 
@@ -476,7 +618,8 @@ mod tests {
 		// Wait for all operations to complete
 		time::sleep(Duration::from_millis(300)).await;
 
-		assert_eq!(core.level_compactions.load(Ordering::SeqCst), 3);
+		// Each of the three wake-ups produces at least one compaction round.
+		assert!(core.level_compactions.load(Ordering::SeqCst) >= 3);
 		assert_eq!(core.memtable_compactions.load(Ordering::SeqCst), 0); // Memtable should not be
 																		 // affected
 
@@ -506,10 +649,11 @@ mod tests {
 		// Wait for all operations to complete
 		time::sleep(Duration::from_millis(300)).await;
 
-		// 2 direct memtable compactions + 2 triggered by level (which is 2)
-		assert_eq!(core.memtable_compactions.load(Ordering::SeqCst), 2);
-		// 2 direct level compactions + 2 triggered by memtable
-		assert_eq!(core.level_compactions.load(Ordering::SeqCst), 4);
+		// Two memtable wake-ups and two level wake-ups, each producing at least one round. A
+		// memtable round also triggers a level compaction, and wake-ups that land mid-run add a
+		// round rather than being dropped.
+		assert!(core.memtable_compactions.load(Ordering::SeqCst) >= 2);
+		assert!(core.level_compactions.load(Ordering::SeqCst) >= 4);
 
 		task_manager.stop().await;
 	}
@@ -528,24 +672,18 @@ mod tests {
 
 		// Wake up memtable and immediately try again while it's still running
 		task_manager.wake_up_memtable();
-		task_manager.wake_up_memtable(); // This should be ignored as task is already running
+		task_manager.wake_up_memtable(); // Recorded as a pending wake-up, not dropped
 
-		// Wait for first task to complete but not the second (if it were scheduled)
-		time::sleep(Duration::from_millis(150)).await;
-
-		// Only one compaction should have occurred
-		assert_eq!(core.memtable_compactions.load(Ordering::SeqCst), 1);
+		// The first wake-up ran a flush; the second guarantees at least one more round. Wait for
+		// the rounds rather than assume how long the blocking hop and the mock delay take.
+		wait_for(|| core.memtable_compactions.load(Ordering::SeqCst) >= 2).await;
 
 		// Do the same test with level compaction
-		time::sleep(Duration::from_millis(150)).await; // Ensure previous level compaction is done
-
 		task_manager.wake_up_level();
-		task_manager.wake_up_level(); // This should be ignored
+		task_manager.wake_up_level(); // Recorded, not dropped
 
-		time::sleep(Duration::from_millis(150)).await;
-
-		// 1 from memtable + 1 directly triggered = 2
-		assert_eq!(core.level_compactions.load(Ordering::SeqCst), 2);
+		// At least the level round the memtable flushes triggered, plus one per direct wake-up.
+		wait_for(|| core.level_compactions.load(Ordering::SeqCst) >= 3).await;
 
 		task_manager.stop().await;
 	}
@@ -578,8 +716,10 @@ mod tests {
 		// Allow time for all tasks to complete
 		time::sleep(Duration::from_millis(1000)).await;
 
-		assert_eq!(core.memtable_compactions.load(Ordering::SeqCst), 10);
-		assert_eq!(core.level_compactions.load(Ordering::SeqCst), 10);
+		// Each of the ten wake-ups runs at least one round; wake-ups that arrive while a round
+		// is running may coalesce into one pending flag, so the count is bounded below, not above.
+		assert!(core.memtable_compactions.load(Ordering::SeqCst) >= 10);
+		assert!(core.level_compactions.load(Ordering::SeqCst) >= 10);
 
 		Arc::try_unwrap(task_manager).expect("Task manager still has references").stop().await;
 	}
@@ -784,12 +924,14 @@ mod tests {
 		wait_for(|| core.error_handler.is_db_stopped()).await;
 		time::sleep(Duration::from_millis(300)).await;
 
-		assert_eq!(core.memtable_attempts.load(Ordering::SeqCst), 1);
+		// The fatal failure is not retried: the only extra attempt is an empty queue check from a
+		// wake-up that landed while the fatal round was running (its pending flag was already set).
+		assert!(core.memtable_attempts.load(Ordering::SeqCst) <= 2);
 		// A fatal failure refuses every writer after it, and no success ends it.
 		assert!(write_stall.check().await.is_err());
 		core.fail_memtable.store(false, Ordering::SeqCst);
 		task_manager.wake_up_memtable();
-		wait_for(|| core.memtable_compactions.load(Ordering::SeqCst) == 1).await;
+		wait_for(|| core.memtable_compactions.load(Ordering::SeqCst) >= 1).await;
 		assert!(core.error_handler.check_error().is_err());
 		task_manager.stop().await;
 	}
@@ -810,14 +952,15 @@ mod tests {
 
 		task_manager.wake_up_memtable();
 		wait_for(|| core.memtable_attempts.load(Ordering::SeqCst) >= 1).await;
-		// The first wait of a retry is 50 ms: a retry would have run again by now.
+		// The first wait of a retry is 50 ms: a retry would have run again by now. The only extra
+		// attempt is an empty queue check from a wake-up that landed while the first round ran.
 		time::sleep(Duration::from_millis(400)).await;
-		assert_eq!(core.memtable_attempts.load(Ordering::SeqCst), 1);
+		assert!(core.memtable_attempts.load(Ordering::SeqCst) <= 2);
 
 		// A flush that succeeds on a later wake ends its own failure, not the stop.
 		core.fail_memtable.store(false, Ordering::SeqCst);
 		task_manager.wake_up_memtable();
-		wait_for(|| core.memtable_compactions.load(Ordering::SeqCst) == 1).await;
+		wait_for(|| core.memtable_compactions.load(Ordering::SeqCst) >= 1).await;
 		assert!(matches!(core.error_handler.check_error(), Err(Error::DatabaseStopped(_))));
 		assert!(core.error_handler.commit_group_error().is_some());
 		assert!(write_stall.check().await.is_err(), "writers stay refused");

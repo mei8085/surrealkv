@@ -731,7 +731,9 @@ async fn close_cuts_short_the_wait_between_two_attempts() {
 	let closed = tokio::time::timeout(STUCK, tree.close()).await.expect("close returns");
 	let took = started.elapsed();
 	assert!(closed.is_err());
-	assert!(took < Duration::from_millis(900), "close waited out the pause: {took:?}");
+	// The bound stays well under the 1.6 s of the next retry pause, so it still proves close does
+	// not wait the pause out; the extra headroom absorbs blocking-pool scheduling under test load.
+	assert!(took < Duration::from_millis(1200), "close waited out the pause: {took:?}");
 }
 
 /// A close that races the retry loop at every point of it loses nothing: it may land during an

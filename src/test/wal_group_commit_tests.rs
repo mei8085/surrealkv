@@ -22,6 +22,7 @@ use test_log::test;
 
 use crate::batch::Batch;
 use crate::ring::PipelineHook;
+use crate::test::manifest_write_failure_tests::{immutables, wait_until};
 use crate::vlog::ValueLocation;
 use crate::wal::parallel_recovery::decode_segment_batches;
 use crate::wal::{segment_name, BLOCK_SIZE, HEADER_SIZE};
@@ -701,8 +702,10 @@ async fn a_failing_group_aborts_every_waiter_and_acknowledges_nothing() {
 			commit_group(&tree, &[(key_of(2, 0), vec![b'l'; 40])], Durability::Immediate).await;
 		assert!(later[0].is_ok(), "fail_after={fail_after}: the next commit replaces the segment");
 		// The segment that failed is not written to again; the background flush of its memtable
-		// removes it.
+		// removes it. The flush runs on the background pool, so wait for its memtable to land in a
+		// table before reopening, rather than assume the scheduling covered it.
 		assert!(!segment.exists() || std::fs::metadata(&segment).unwrap().len() == acked_len);
+		wait_until("the memtable of the failed segment to flush", || immutables(&tree) == 0).await;
 
 		release_lock(&tree);
 		mark_closed(&tree);

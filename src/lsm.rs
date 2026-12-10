@@ -58,6 +58,12 @@ pub trait CompactionOperations: Send + Sync {
 
 	/// Returns true if there are immutable memtables pending flush.
 	fn has_pending_immutables(&self) -> bool;
+
+	/// Returns true if a level compaction would merge or move a table right now, i.e. the level
+	/// sizes or the L0 file count are still over the strategy's thresholds. The background level
+	/// task uses this to keep compacting until the pressure that stalls writers is gone instead of
+	/// parking after a single compaction that leaves it in place.
+	fn has_pending_compaction(&self) -> bool;
 }
 
 // ===== Core LSM Tree Implementation =====
@@ -1341,6 +1347,21 @@ impl CompactionOperations for CoreInner {
 
 	fn has_pending_immutables(&self) -> bool {
 		self.immutable_memtables.read().map(|guard| !guard.is_empty()).unwrap_or(false)
+	}
+
+	fn has_pending_compaction(&self) -> bool {
+		// Ask the same strategy the background task compacts with: a level has pending
+		// compaction exactly when it would pick a merge rather than skip.
+		let strategy =
+			crate::compaction::leveled::Strategy::from_options(Arc::clone(&self.opts));
+		let manifest = match self.level_manifest.read() {
+			Ok(manifest) => manifest,
+			Err(_) => return false,
+		};
+		matches!(
+			strategy.pick_levels(&manifest),
+			Ok(crate::compaction::CompactionChoice::Merge(_))
+		)
 	}
 }
 

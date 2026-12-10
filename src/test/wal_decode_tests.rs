@@ -18,6 +18,7 @@ use tempfile::TempDir;
 
 use crate::batch::{Batch, BATCH_VERSION};
 use crate::error::Error;
+use crate::test::manifest_write_failure_tests::{immutables, wait_until};
 use crate::varint::put_varint_u64;
 use crate::vlog::ValuePointer;
 use crate::wal::manager::Wal;
@@ -688,6 +689,9 @@ async fn tree_recovers_exactly_the_acknowledged_commits_after_a_failed_append() 
 	let outcome = tokio::time::timeout(Duration::from_secs(20), txn.commit()).await;
 	assert!(matches!(outcome, Ok(Ok(()))), "a later commit must succeed: {outcome:?}");
 	assert!(!segment.exists() || file_len(&segment) == acked_len);
+	// The background flush that removes the failed segment's memtable runs on the background pool:
+	// wait for it to land before reopening, so recovery reads the acknowledged commits from a table.
+	wait_until("the memtable of the failed segment to flush", || immutables(&tree) == 0).await;
 
 	tree.core.inner.lockfile.lock().unwrap().release().unwrap();
 	drop(tree);

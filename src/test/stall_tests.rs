@@ -563,3 +563,70 @@ fn test_pacing_does_not_need_the_time_driver() {
 		});
 	}
 }
+
+/// Reproduction of the L0 stall liveness failure: with tiny memtables and a low L0 stall
+/// threshold, 16 writers must all finish once the background compaction drains L0, and every
+/// committed value must stay readable.
+#[test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
+async fn test_l0_stall_drains_and_all_writers_continue() {
+	let temp_dir = tempfile::tempdir().unwrap();
+	let mut opts = crate::Options::default();
+	opts.path = temp_dir.path().to_path_buf();
+	opts.max_memtable_size = 16 * 1024;
+	opts.level_count = 4;
+	opts.level0_max_files = 4;
+	opts.l0_stall_threshold = 4;
+	opts.memtable_stall_threshold = 2;
+	opts.max_bytes_for_level = 64 * 1024;
+	opts.target_file_size = 64 * 1024;
+	opts.block_cache = Arc::new(crate::cache::BlockCache::with_capacity_bytes(1024 * 1024));
+
+	let tree: Tree = TreeBuilder::with_options(opts).build().unwrap();
+	let tree = Arc::new(tree);
+
+	const WRITERS: usize = 16;
+	const COMMITS: usize = 1500;
+	let started = std::time::Instant::now();
+
+	let mut handles = Vec::with_capacity(WRITERS);
+	for writer_id in 0..WRITERS {
+		let tree = Arc::clone(&tree);
+		handles.push(tokio::spawn(async move {
+			for i in 0..COMMITS {
+				let key = format!("w{writer_id:02}_k{i:05}");
+				let value = vec![(writer_id as u8).wrapping_add(i as u8); 200];
+				let mut txn = tree.begin().unwrap();
+				txn.set(key.as_bytes(), &value).unwrap();
+				txn.commit().await.unwrap();
+			}
+		}));
+	}
+
+	for handle in handles {
+		tokio::time::timeout(Duration::from_secs(60), handle)
+			.await
+			.expect("a writer stayed stalled past 60s")
+			.unwrap();
+	}
+
+	let elapsed = started.elapsed();
+	assert!(elapsed < Duration::from_secs(60), "writes took {elapsed:?}");
+
+	// Every successfully committed value must be readable.
+	let txn = tree.begin().unwrap();
+	for writer_id in 0..WRITERS {
+		for i in 0..COMMITS {
+			let key = format!("w{writer_id:02}_k{i:05}");
+			let expected = vec![(writer_id as u8).wrapping_add(i as u8); 200];
+			let got = txn.get(key.as_bytes()).unwrap();
+			assert_eq!(got.as_deref(), Some(expected.as_slice()), "missing {key}");
+		}
+	}
+	drop(txn);
+
+	let tree = match Arc::try_unwrap(tree) {
+		Ok(t) => t,
+		Err(_) => panic!("Failed to unwrap Arc<Tree>"),
+	};
+	tree.close().await.unwrap();
+}
