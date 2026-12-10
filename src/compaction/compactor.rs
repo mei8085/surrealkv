@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, RwLockWriteGuard};
 
 use crate::compaction::{CompactionChoice, CompactionInput, CompactionStrategy};
-use crate::error::{BackgroundErrorHandler, Result};
+use crate::error::Result;
 use crate::iter::{BoxedLSMIterator, CompactionIterator};
 use crate::levels::{write_manifest_to_disk, LevelManifest, ManifestChangeSet};
 use crate::lsm::{cleanup_vlog, CoreInner};
@@ -46,6 +46,56 @@ impl Drop for HiddenTablesGuard {
 	}
 }
 
+/// RAII guard that deletes the output files a compaction wrote until its manifest write makes
+/// them belong to the tree. A merge that fails with an I/O error is run again, so its files must
+/// not linger: the in-memory manifest does not list them and the next attempt picks new ids, so
+/// a file left behind would be one no manifest names. Once the manifest lists the outputs they
+/// are live tables, and the guard forgets them. A manifest write that failed from the rename on
+/// may have listed them already, so the caller claims the guard then and leaves them to recovery.
+struct CompactionOutputsGuard {
+	paths: Vec<PathBuf>,
+	claimed: bool,
+}
+
+impl CompactionOutputsGuard {
+	fn new(paths: Vec<PathBuf>) -> Self {
+		Self {
+			paths,
+			claimed: false,
+		}
+	}
+
+	/// Adds an output written after the guard was created, so a failure that comes between two
+	/// outputs still removes all of them.
+	fn track(&mut self, path: PathBuf) {
+		self.paths.push(path);
+	}
+
+	/// Forgets the outputs' files: the manifest now lists them.
+	fn claim(&mut self) {
+		self.claimed = true;
+	}
+}
+
+impl Drop for CompactionOutputsGuard {
+	fn drop(&mut self) {
+		if self.claimed {
+			return;
+		}
+		for path in &self.paths {
+			if let Err(e) = std::fs::remove_file(path) {
+				if e.kind() != std::io::ErrorKind::NotFound {
+					tracing::warn!(
+						"Failed to remove an output of a failed compaction: {}: {}",
+						path.display(),
+						e
+					);
+				}
+			}
+		}
+	}
+}
+
 /// Compaction options
 pub(crate) struct CompactionOptions {
 	pub(crate) lopts: Arc<LSMOptions>,
@@ -53,7 +103,6 @@ pub(crate) struct CompactionOptions {
 	pub(crate) active_memtable: Arc<RwLock<Arc<MemTable>>>,
 	pub(crate) immutable_memtables: Arc<RwLock<ImmutableMemtables>>,
 	pub(crate) vlog: Option<Arc<VLog>>,
-	pub(crate) error_handler: Arc<BackgroundErrorHandler>,
 	/// Snapshot tracker for snapshot-aware compaction.
 	///
 	/// During compaction, we query this to get the list of active snapshot
@@ -79,7 +128,6 @@ impl CompactionOptions {
 			active_memtable: Arc::clone(&tree.active_memtable),
 			immutable_memtables: Arc::clone(&tree.immutable_memtables),
 			vlog: tree.vlog.clone(),
-			error_handler: Arc::clone(&tree.error_handler),
 			snapshot_tracker: tree.snapshot_tracker.clone(),
 			visible_seq_num: Arc::clone(&tree.visible_seq_num),
 			#[cfg(test)]
@@ -126,6 +174,10 @@ impl Compactor {
 			&input.tables_to_merge,
 		);
 
+		// Every output file this merge writes is removed if the merge fails, so that a failure
+		// leaves no file that no manifest lists.
+		let mut outputs = CompactionOutputsGuard::new(Vec::new());
+
 		let tables = levels.get_all_tables();
 		let to_merge: Vec<_> =
 			input.tables_to_merge.iter().filter_map(|&id| tables.get(&id).cloned()).collect();
@@ -142,29 +194,38 @@ impl Compactor {
 		// Write merged data, rolling over to a new output file at
 		// target_file_size boundaries. Returns the (id, path) of every
 		// finished output.
-		let outputs = match self.write_merged_table(iterators, input) {
+		let written = match self.write_merged_table(iterators, input, &mut outputs) {
 			Ok(result) => result,
 			Err(e) => {
-				// Guard will unhide tables on drop
+				// The guards remove the outputs and unhide the inputs.
 				return Err(e);
 			}
 		};
 
 		// Open the finished outputs
-		let mut new_tables = Vec::with_capacity(outputs.len());
-		for (id, path) in &outputs {
+		let mut new_tables = Vec::with_capacity(written.len());
+		for (id, path) in &written {
 			match self.open_table(*id, path) {
 				Ok(table) => new_tables.push(table),
 				Err(e) => {
-					// Guard will unhide tables on drop; the already-written
-					// output files are removed as orphans on next startup.
+					// The guard removes the outputs and unhides the inputs.
 					return Err(e);
 				}
 			}
 		}
 
-		// Update manifest - this will commit the guard on success
-		self.update_manifest(input, new_tables, &mut guard)?;
+		// Update manifest - this will commit the guards on success
+		if let Err(e) = self.update_manifest(input, new_tables, &mut guard) {
+			// A manifest write that failed from the rename on may have listed the outputs: they
+			// stay, and recovery decides whether they are live, as it does for a direct table.
+			if matches!(e, crate::error::Error::ManifestWriteUncertain(_)) {
+				outputs.claim();
+			}
+			return Err(e);
+		}
+
+		// The manifest lists the outputs: they are live tables now.
+		outputs.claim();
 
 		self.cleanup_old_tables(input);
 
@@ -212,11 +273,13 @@ impl Compactor {
 	/// inputs independent of level size (issue #397).
 	///
 	/// Returns the `(table_id, path)` of every finished output; empty if the
-	/// merge produced no entries and no active range deletions.
+	/// merge produced no entries and no active range deletions. Each output is added to
+	/// `outputs` as it is created, so a failure in the middle of the merge leaves none behind.
 	fn write_merged_table(
 		&self,
 		merge_iter: Vec<BoxedLSMIterator<'_>>,
 		input: &CompactionInput,
+		outputs: &mut CompactionOutputsGuard,
 	) -> Result<Vec<(u64, PathBuf)>> {
 		// Collect range deletions from all input tables being merged
 		let mut range_deletions = Vec::new();
@@ -245,7 +308,7 @@ impl Compactor {
 		.with_range_deletions(range_deletions.clone());
 
 		let target_file_size = self.options.lopts.target_file_size;
-		let mut outputs: Vec<(u64, PathBuf)> = Vec::new();
+		let mut finished: Vec<(u64, PathBuf)> = Vec::new();
 		let mut current: Option<(TableWriter<SysFile>, u64, PathBuf)> = None;
 		let mut prev_user_key: Vec<u8> = Vec::new();
 
@@ -264,7 +327,7 @@ impl Compactor {
 						w.add_range_deletion(start.clone(), end.clone(), *seq);
 					}
 					self.finish_output(w, id, &path)?;
-					outputs.push((id, path));
+					finished.push((id, path));
 				}
 			}
 
@@ -275,6 +338,8 @@ impl Compactor {
 					let id = self.options.level_manifest.read()?.next_table_id();
 					let path = self.get_table_path(id);
 					let file = SysFile::create(&path)?;
+					// From here on the file exists: a later failure removes it.
+					outputs.track(path.clone());
 					let writer = TableWriter::new(
 						file,
 						id,
@@ -295,30 +360,31 @@ impl Compactor {
 				w.add_range_deletion(start.clone(), end.clone(), *seq);
 			}
 			self.finish_output(w, id, &path)?;
-			outputs.push((id, path));
+			finished.push((id, path));
 		} else if !comp_iter.active_range_deletions().is_empty() {
 			// No point entries were produced, but active range deletions exist.
 			// Write a single output SST containing the range deletions so they are preserved.
 			let id = self.options.level_manifest.read()?.next_table_id();
 			let path = self.get_table_path(id);
 			let file = SysFile::create(&path)?;
+			outputs.track(path.clone());
 			let mut writer =
 				TableWriter::new(file, id, Arc::clone(&self.options.lopts), input.target_level);
 			for (start, end, seq) in comp_iter.active_range_deletions() {
 				writer.add_range_deletion(start.clone(), end.clone(), *seq);
 			}
 			self.finish_output(writer, id, &path)?;
-			outputs.push((id, path));
+			finished.push((id, path));
 		}
 
-		if !outputs.is_empty() {
+		if !finished.is_empty() {
 			// Durability: the directory entries of all outputs must be
 			// durable BEFORE the manifest (fsynced in update_manifest)
 			// references them (surrealdb/surrealdb#7426).
 			crate::lsm::fsync_directory(self.options.lopts.sstable_dir())?;
 		}
 
-		Ok(outputs)
+		Ok(finished)
 	}
 
 	/// Finishes one compaction output and makes its contents durable. The
@@ -368,9 +434,9 @@ impl Compactor {
 		// Write manifest to disk - if this fails, revert in-memory state
 		if let Err(e) = write_manifest_to_disk(&manifest) {
 			manifest.revert_changeset(rollback);
-			self.options
-				.error_handler
-				.set_error(e.clone(), crate::error::BackgroundErrorReason::ManifestWrite);
+			// The caller records the failure and says whether it stops the database: a
+			// before-the-rename failure leaves the manifest as it was and may be retried once
+			// the I/O condition passes, and one from the rename on is uncertain and stays.
 			return Err(e);
 		}
 

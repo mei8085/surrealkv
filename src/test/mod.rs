@@ -30,6 +30,8 @@ pub mod commit_pipeline_gate_tests;
 pub mod commit_pipeline_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub mod compaction_horizon_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub mod compaction_recovery_tests;
 #[cfg(test)]
 pub mod compaction_memory_proofs;
 #[cfg(test)]

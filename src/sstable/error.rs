@@ -310,3 +310,12 @@ impl fmt::Display for SSTableError {
 }
 
 impl std::error::Error for SSTableError {}
+
+impl SSTableError {
+	/// Whether the error reports that a table's bytes are unusable, as opposed to a failure of
+	/// the host while they are being read or written. Corruption does not heal by running the
+	/// work again; a failure of the system might, so the background task may retry it.
+	pub(crate) fn is_corruption(&self) -> bool {
+		!matches!(self, SSTableError::FailedToGetSystemTime { .. })
+	}
+}

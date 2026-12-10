@@ -151,7 +151,8 @@ impl TaskManager {
 			let write_stall = Arc::clone(&write_stall);
 
 			let handle = tokio::spawn(async move {
-				loop {
+				let error_handler = core.error_handler();
+				'task: loop {
 					// Wait for notification
 					notify.notified().await;
 
@@ -165,13 +166,43 @@ impl TaskManager {
 					// Use leveled compaction strategy
 					let strategy: Arc<dyn CompactionStrategy> =
 						Arc::new(Strategy::from_options(Arc::clone(&opts)));
-					if let Err(e) = core.compact(strategy) {
-						tracing::error!("Level compaction task error: {e:?}");
-						core.error_handler().set_error(e, BackgroundErrorReason::Compaction);
-						write_stall.signal_shutdown();
-					} else {
-						tracing::debug!("Level compaction completed successfully");
-						write_stall.signal_work_done();
+					// A compaction that fails below `FatalError` wrote no live table: its outputs
+					// were removed and its inputs stay as they were, so it is run again until it
+					// succeeds. A success ends the error it recorded. A fatal or unrecoverable
+					// failure (an uncertain manifest, corruption) stays for good and refuses
+					// writes until the database is reopened.
+					let mut retry_wait = FLUSH_RETRY_MIN;
+					loop {
+						match core.compact(Arc::clone(&strategy)) {
+							Ok(()) => {
+								tracing::debug!("Level compaction completed successfully");
+								error_handler.recover(BackgroundErrorReason::Compaction);
+								write_stall.signal_work_done();
+								break;
+							}
+							Err(e) => {
+								tracing::error!("Level compaction task error: {e:?}");
+								let severity = error_handler
+									.set_error(e, BackgroundErrorReason::Compaction);
+								if severity >= ErrorSeverity::FatalError
+									|| error_handler.commit_group_error().is_some()
+								{
+									write_stall.signal_shutdown();
+									break;
+								}
+								// The inputs stay where they are and the outputs are gone, so
+								// the compaction is run again. Commits fail meanwhile, and the
+								// writers stalled on it are let go.
+								write_stall.signal_failure();
+								let _ =
+									tokio::time::timeout(retry_wait, notify.notified()).await;
+								if stop_flag.load(Ordering::SeqCst) {
+									running.store(false, Ordering::SeqCst);
+									break 'task;
+								}
+								retry_wait = (retry_wait * 2).min(FLUSH_RETRY_MAX);
+							}
+						}
 					}
 					running.store(false, Ordering::SeqCst);
 				}
@@ -289,6 +320,13 @@ mod tests {
 		level_delay_ms: u64,
 		fail_memtable: Arc<AtomicBool>,
 		fail_level: Arc<AtomicBool>,
+		/// How many of the next `compact` calls fail, as `fail_level` does
+		level_failures: AtomicUsize,
+		/// Whether a failed `compact` is an I/O error, which is recoverable
+		level_failure_is_io: AtomicBool,
+		/// Whether a failed `compact` is a corruption, which is not recoverable
+		level_failure_is_corruption: AtomicBool,
+		level_attempts: AtomicUsize,
 		/// The next calls of `compact_memtable` that fail, as `fail_memtable` does
 		memtable_failures: AtomicUsize,
 		/// Whether a failed `compact_memtable` is an I/O error, which is fatal
@@ -306,6 +344,10 @@ mod tests {
 				level_delay_ms: 20,
 				fail_memtable: Arc::new(AtomicBool::new(false)),
 				fail_level: Arc::new(AtomicBool::new(false)),
+				level_failures: AtomicUsize::new(0),
+				level_failure_is_io: AtomicBool::new(false),
+				level_failure_is_corruption: AtomicBool::new(false),
+				level_attempts: AtomicUsize::new(0),
 				memtable_failures: AtomicUsize::new(0),
 				memtable_failure_is_io: AtomicBool::new(false),
 				memtable_attempts: AtomicUsize::new(0),
@@ -321,6 +363,10 @@ mod tests {
 				level_delay_ms,
 				fail_memtable: Arc::new(AtomicBool::new(false)),
 				fail_level: Arc::new(AtomicBool::new(false)),
+				level_failures: AtomicUsize::new(0),
+				level_failure_is_io: AtomicBool::new(false),
+				level_failure_is_corruption: AtomicBool::new(false),
+				level_attempts: AtomicUsize::new(0),
 				memtable_failures: AtomicUsize::new(0),
 				memtable_failure_is_io: AtomicBool::new(false),
 				memtable_attempts: AtomicUsize::new(0),
@@ -372,8 +418,35 @@ mod tests {
 				std::hint::spin_loop();
 			}
 
-			// Check if should fail
-			if self.fail_level.load(Ordering::SeqCst) {
+			self.level_attempts.fetch_add(1, Ordering::SeqCst);
+
+			// Take one of the failures queued before the flag, as the memtable mock does: a test
+			// that lets a later attempt succeed sets the flag false and the count still fails the
+			// ones before it.
+			let mut left = self.level_failures.load(Ordering::SeqCst);
+			let failing = loop {
+				if left == 0 {
+					break false;
+				}
+				match self.level_failures.compare_exchange(
+					left,
+					left - 1,
+					Ordering::SeqCst,
+					Ordering::SeqCst,
+				) {
+					Ok(_) => break true,
+					Err(now) => left = now,
+				}
+			};
+			if failing || self.fail_level.load(Ordering::SeqCst) {
+				if self.level_failure_is_io.load(Ordering::SeqCst) {
+					return Err(Error::Io(Arc::new(std::io::Error::other("level error"))));
+				}
+				if self.level_failure_is_corruption.load(Ordering::SeqCst) {
+					return Err(Error::Corruption(
+						"level error: the table failed its checksum".into(),
+					));
+				}
 				return Err(Error::Other("level error".into()));
 			}
 
@@ -838,6 +911,81 @@ mod tests {
 		wait_for(|| core.memtable_attempts.load(Ordering::SeqCst) >= 3).await;
 
 		stop_within_a_bound(task_manager).await;
+	}
+
+	/// A compaction that fails with an I/O error is run again by the background task, and the
+	/// success that follows ends the error, so writes are accepted again: the database does not
+	/// stay stopped once the transient condition is gone, without a restart.
+	#[test(tokio::test(flavor = "multi_thread"))]
+	async fn test_a_recoverable_compaction_failure_is_retried_until_it_succeeds() {
+		let write_stall = test_write_stall();
+		let core = Arc::new(MockCoreInner::new());
+		core.level_failure_is_io.store(true, Ordering::SeqCst);
+		core.level_failures.store(2, Ordering::SeqCst);
+		let task_manager = TaskManager::new(
+			Arc::clone(&core) as Arc<dyn CompactionOperations>,
+			Arc::new(Options::default()),
+			Arc::clone(&write_stall),
+		);
+
+		task_manager.wake_up_level();
+		wait_for(|| core.level_compactions.load(Ordering::SeqCst) == 1).await;
+
+		assert_eq!(core.level_attempts.load(Ordering::SeqCst), 3, "two failures then a success");
+		// The failure was recorded once and the success ended it.
+		assert!(core.error_handler.check_error().is_ok());
+		assert!(!core.error_handler.is_db_stopped());
+		assert!(write_stall.check().await.is_ok(), "writes are accepted again");
+		task_manager.stop().await;
+	}
+
+	/// A compaction that reports corruption stops the database for good: it is not run again,
+	/// and no success of a later run ends it.
+	#[test(tokio::test(flavor = "multi_thread"))]
+	async fn test_a_compaction_corruption_failure_is_not_retried() {
+		let write_stall = test_write_stall();
+		let core = Arc::new(MockCoreInner::new());
+		core.fail_level.store(true, Ordering::SeqCst);
+		core.level_failure_is_corruption.store(true, Ordering::SeqCst);
+		let task_manager = TaskManager::new(
+			Arc::clone(&core) as Arc<dyn CompactionOperations>,
+			Arc::new(Options::default()),
+			Arc::clone(&write_stall),
+		);
+
+		task_manager.wake_up_level();
+		wait_for(|| core.level_attempts.load(Ordering::SeqCst) >= 1).await;
+		time::sleep(Duration::from_millis(400)).await;
+
+		assert_eq!(core.level_attempts.load(Ordering::SeqCst), 1, "corruption is not retried");
+		assert!(write_stall.check().await.is_err(), "writers stay refused");
+		// A later success does not end a corruption.
+		core.fail_level.store(false, Ordering::SeqCst);
+		core.level_failure_is_corruption.store(false, Ordering::SeqCst);
+		task_manager.wake_up_level();
+		wait_for(|| core.level_compactions.load(Ordering::SeqCst) == 1).await;
+		assert!(core.error_handler.check_error().is_err(), "corruption keeps the database stopped");
+		task_manager.stop().await;
+	}
+
+	/// A flush that fails once and succeeds on the retry ends its error without a restart, as it
+	/// always has; the compaction loop that follows is unchanged.
+	#[test(tokio::test(flavor = "multi_thread"))]
+	async fn test_a_recovered_flush_lets_the_compaction_run_after_it() {
+		let core = Arc::new(MockCoreInner::new());
+		core.memtable_failures.store(1, Ordering::SeqCst);
+		let task_manager = TaskManager::new(
+			Arc::clone(&core) as Arc<dyn CompactionOperations>,
+			Arc::new(Options::default()),
+			test_write_stall(),
+		);
+
+		task_manager.wake_up_memtable();
+		wait_for(|| core.level_compactions.load(Ordering::SeqCst) == 1).await;
+
+		assert_eq!(core.memtable_attempts.load(Ordering::SeqCst), 2);
+		assert!(core.error_handler.check_error().is_ok());
+		task_manager.stop().await;
 	}
 
 	struct AboveThresholdProvider {

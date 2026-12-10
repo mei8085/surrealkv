@@ -255,16 +255,21 @@ impl BackgroundErrorHandler {
 			// cannot go on
 			(BackgroundErrorReason::CommitGroup, _) => ErrorSeverity::Unrecoverable,
 
-			// Corruption errors are unrecoverable
-			(_, Error::Corruption(_) | Error::CorruptedBlock(_) | Error::ManifestCorruption(_)) => {
-				ErrorSeverity::Unrecoverable
-			}
+			// Corruption errors are unrecoverable: the data does not become readable by running the
+			// work again, so no retry may end them and writes must stay refused
+			(_, Error::Corruption(_)
+			| Error::CorruptedBlock(_)
+			| Error::CorruptedTableMetadata(_)
+			| Error::ManifestCorruption(_)
+			| Error::Decompression(_)
+			| Error::InvalidTableFormat) => ErrorSeverity::Unrecoverable,
+
+			// A table that cannot be decoded is corrupt; one that only could not be timestamped
+			// may be written again
+			(_, Error::SSTable(err)) if err.is_corruption() => ErrorSeverity::Unrecoverable,
 
 			// Table ID collision is a critical consistency error
 			(_, Error::TableIDCollision(_)) => ErrorSeverity::Unrecoverable,
-
-			// Corrupted table metadata is unrecoverable
-			(_, Error::CorruptedTableMetadata(_)) => ErrorSeverity::Unrecoverable,
 
 			// The manifest on disk may not be the one in memory: nothing may be retried on it
 			(_, Error::ManifestWriteUncertain(_)) => ErrorSeverity::FatalError,
@@ -272,11 +277,11 @@ impl BackgroundErrorHandler {
 			// I/O errors during memtable flush are fatal
 			(BackgroundErrorReason::MemtablaFlush, Error::Io(_)) => ErrorSeverity::FatalError,
 
-			// I/O errors during compaction are fatal
-			(BackgroundErrorReason::Compaction, Error::Io(_)) => ErrorSeverity::FatalError,
-
-			// Manifest write I/O is fatal
-			(BackgroundErrorReason::ManifestWrite, Error::Io(_)) => ErrorSeverity::FatalError,
+			// An I/O error during compaction may pass: the inputs are untouched and the outputs
+			// are removed, so the background task runs the compaction again, and a success ends
+			// the error it recorded. Corruption and a manifest write from the rename on are
+			// caught above and are not retried.
+			(BackgroundErrorReason::Compaction, Error::Io(_)) => ErrorSeverity::HardError,
 
 			// Default: treat as hard error for safety
 			_ => ErrorSeverity::HardError,
@@ -586,7 +591,57 @@ mod tests {
 		assert!(handler.is_db_stopped());
 		let remaining = handler.get_error().unwrap();
 		assert_eq!(remaining.reason, BackgroundErrorReason::Compaction);
-		assert_eq!(remaining.severity, ErrorSeverity::FatalError);
+		assert_eq!(remaining.severity, ErrorSeverity::HardError);
+	}
+
+	/// A compaction's I/O error is recoverable, and a success of the compaction ends it: the
+	/// database takes writes again without a restart. Corruption does not: no retry makes the
+	/// bytes readable, so it stays and refuses writes until the database is reopened.
+	#[test]
+	fn a_compaction_io_error_is_recoverable_but_its_corruption_is_not() {
+		let io = || Error::Io(Arc::new(std::io::Error::other("no file descriptor")));
+		let table = |error: crate::sstable::error::SSTableError| Error::SSTable(error);
+
+		// I/O: hard, and ended by the success of the compaction that comes after.
+		{
+			let handler = BackgroundErrorHandler::new();
+			let severity = handler.set_error(io(), BackgroundErrorReason::Compaction);
+			assert_eq!(severity, ErrorSeverity::HardError);
+			assert!(handler.is_db_stopped());
+			assert!(handler.recover(BackgroundErrorReason::Compaction));
+			assert!(handler.check_error().is_ok(), "a success of the compaction ends the error");
+		}
+
+		// Corruption: unrecoverable, and no success ends it.
+		for corrupt in [
+			Error::Corruption("a table failed its checksum".into()),
+			Error::CorruptedBlock("bad restart points".into()),
+			table(crate::sstable::error::SSTableError::BadMagicNumber {
+				magic: vec![0; 8],
+			}),
+			table(crate::sstable::error::SSTableError::ChecksumVerificationFailed {
+				block_offset: 4096,
+			}),
+		] {
+			let handler = BackgroundErrorHandler::new();
+			let severity = handler.set_error(corrupt, BackgroundErrorReason::Compaction);
+			assert_eq!(severity, ErrorSeverity::Unrecoverable);
+			assert!(!handler.recover(BackgroundErrorReason::Compaction));
+			assert!(handler.check_error().is_err(), "corruption keeps the database stopped");
+		}
+
+		// A failure of the host that is not about the bytes, like a bad clock, may pass.
+		{
+			let handler = BackgroundErrorHandler::new();
+			let severity = handler.set_error(
+				table(crate::sstable::error::SSTableError::FailedToGetSystemTime {
+					source: "before the epoch".into(),
+				}),
+				BackgroundErrorReason::Compaction,
+			);
+			assert_eq!(severity, ErrorSeverity::HardError);
+			assert!(handler.recover(BackgroundErrorReason::Compaction));
+		}
 	}
 
 	/// The recovery of a flush ends the flush's own error, never the stop a commit group caused:
@@ -691,7 +746,8 @@ mod tests {
 	#[test]
 	fn the_error_reported_is_the_most_severe_of_those_of_every_reason() {
 		let hard = || Error::Other("hard".into());
-		let fatal = || Error::Io(Arc::new(std::io::Error::other("fatal")));
+		// An uncertain manifest write is fatal from any reason; a compaction's I/O error is not.
+		let fatal = || Error::ManifestWriteUncertain("fatal".into());
 		for hard_first in [true, false] {
 			let handler = BackgroundErrorHandler::new();
 			if hard_first {
