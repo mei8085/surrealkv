@@ -73,6 +73,8 @@ pub mod manifest_write_retry_tests;
 #[cfg(test)]
 pub mod manifest_write_stop_tests;
 #[cfg(test)]
+pub mod memtable_budget_tests;
+#[cfg(test)]
 pub mod memtable_tests;
 #[cfg(test)]
 pub mod recovery_integration_tests;

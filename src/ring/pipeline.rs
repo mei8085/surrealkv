@@ -267,6 +267,14 @@ enum ApplyStop {
 	ArenaFull {
 		empty: bool,
 	},
+	/// The next batch would push the active memtable's durable budget charge
+	/// (`max_memtable_size`, including value payloads outside the arena) past its
+	/// limit. Like `ArenaFull { empty: false }` the table has to rotate and the
+	/// batch is retried on the fresh active memtable. `empty` is only true for a
+	/// batch larger than the whole quota, which the oversized cutoff handles.
+	BudgetFull {
+		empty: bool,
+	},
 	/// The next batch was logged in a different segment than the one the active
 	/// memtable is tagged with.
 	Stale {
@@ -1235,7 +1243,9 @@ impl CommitPipeline {
 		// logs a record twice): every other case is repaired in step 3, because the
 		// estimate is a worst case, so how far a group gets into a memtable is only
 		// known by applying it.
-		if oversized.first() == Some(&false) && self.needs_rotation_for(estimates[0])? {
+		if oversized.first() == Some(&false)
+			&& self.needs_rotation_for(batches[0].logical_memtable_bytes(), estimates[0])?
+		{
 			self.inner.rotate_memtable()?;
 			if let Some(ref tm) = self.task_manager {
 				tm.wake_up_memtable();
@@ -1339,6 +1349,9 @@ impl CommitPipeline {
 				ApplyStop::Oversized
 				| ApplyStop::ArenaFull {
 					empty: true,
+				}
+				| ApplyStop::BudgetFull {
+					empty: true,
 				} => {
 					self.write_direct_to_l0(&batches[at], oldest_segment(&segments[at + 1..]))?;
 					*applied = true;
@@ -1346,6 +1359,9 @@ impl CommitPipeline {
 					stale_rounds = 0;
 				}
 				ApplyStop::ArenaFull {
+					empty: false,
+				}
+				| ApplyStop::BudgetFull {
 					empty: false,
 				} => {
 					self.inner.rotate_memtable()?;
@@ -1507,11 +1523,19 @@ impl CommitPipeline {
 		try_reserve_wal(buf, bytes)
 	}
 
-	/// Whether a batch that needs `bytes` of memtable does not fit what is left of a
-	/// non-empty active memtable, so the memtable has to rotate before the batch is logged.
-	fn needs_rotation_for(&self, bytes: u64) -> Result<bool> {
+	/// Whether a batch does not fit the active memtable, so the memtable has to
+	/// rotate before the batch is logged.
+	///
+	/// Two budgets are checked: the durable `max_memtable_size` charge of the
+	/// batch's logical key/value payloads (the budget the configuration names and
+	/// the one that bounds large values whose heap bytes are outside the arena),
+	/// and the arena's own structural capacity via the worst-case reservation
+	/// estimate. The payload check is what rotates tables holding large values;
+	/// the arena check stays as the hard safety net for estimator drift.
+	fn needs_rotation_for(&self, logical_bytes: u64, arena_bytes: u64) -> Result<bool> {
 		let active = self.inner.active_memtable.read()?;
-		Ok(!active.is_empty() && !active.can_fit(bytes))
+		Ok(!active.is_empty()
+			&& (!active.budget_can_fit(logical_bytes) || !active.can_fit(arena_bytes)))
 	}
 
 	/// Applies `batches[from..]` to the active memtable under one read guard and
@@ -1608,6 +1632,19 @@ impl CommitPipeline {
 					at,
 					ApplyStop::Stale {
 						active_tag: tag,
+					},
+				));
+			}
+			// Enforce the configured memtable budget on the durable logical
+			// payload charge. The pre-log rotation only checked the group's
+			// first batch; a group with several batches can cross the budget
+			// here. The batch is untouched (the check precedes `add_owned`), so
+			// the caller rotates and retries.
+			if !active.budget_can_fit(batches[at].logical_memtable_bytes()) {
+				return Ok((
+					at,
+					ApplyStop::BudgetFull {
+						empty: active.is_empty(),
 					},
 				));
 			}
@@ -2064,10 +2101,7 @@ mod free_retired_tests {
 
 	use super::super::commit_ring::{CommitRing, RingEntry};
 	use super::{
-		free_retired_from,
-		retire_due,
-		retired_slots_per_step,
-		RETIRED_FREE_CHUNK,
+		free_retired_from, retire_due, retired_slots_per_step, RETIRED_FREE_CHUNK,
 		RETIRE_EVERY_ENTRIES,
 	};
 
@@ -2492,9 +2526,12 @@ mod scratch_tests {
 
 		let mut batch = Batch::new(1);
 		for i in 0..400u32 {
-			let value = ValueLocation::with_inline_value(b"value".to_vec()).encode();
+			// Short keys and one-byte values keep the durable logical-budget gate
+			// (4 KiB quota) from stopping the batch first; the 400 structural
+			// inserts still exhaust the 4 KiB artmap arena, which is the drift
+			// this test drives with the bogus `100` reservation estimate.
 			batch
-				.add_record(InternalKeyKind::Set, format!("key{i:05}").into_bytes(), Some(value), 0)
+				.add_record(InternalKeyKind::Set, format!("k{i}").into_bytes(), Some(vec![b'v']), 0)
 				.unwrap();
 		}
 		let mut batches = [batch];

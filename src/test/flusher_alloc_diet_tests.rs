@@ -30,15 +30,7 @@ use crate::ring::{CommitPipeline, PipelineHook};
 use crate::vlog::ValueLocation;
 use crate::wal::parallel_recovery::decode_segment_batches;
 use crate::{
-	Error,
-	InternalKeyKind,
-	LSMIterator,
-	Mode,
-	Options,
-	Transaction,
-	Tree,
-	Value,
-	WriteOptions,
+	Error, InternalKeyKind, LSMIterator, Mode, Options, Transaction, Tree, Value, WriteOptions,
 };
 
 // ---------------------------------------------------------------------------
@@ -1021,7 +1013,12 @@ async fn a_batch_that_does_not_fit_an_empty_memtable_is_written_to_l0_whole() {
 async fn a_value_log_group_is_sized_after_its_values_are_replaced_by_pointers() {
 	for vlog in [true, false] {
 		let dir = TempDir::new("alloc_diet").unwrap();
-		let tree = Tree::new(small_memtable_options(dir.path(), vlog)).unwrap();
+		// The pre-huge batches carry ~11 KiB of logical payload, so the corrected
+		// payload-aware budget needs a 16 KiB quota to keep them in one memtable;
+		// the 24 KiB `huge` batch stays over that quota and is still routed to L0.
+		let mut opts = Arc::unwrap_or_clone(small_memtable_options(dir.path(), vlog));
+		opts.max_memtable_size = 16 * 1024;
+		let tree = Tree::new(Arc::new(opts)).unwrap();
 		stop_background_tasks(&tree).await;
 
 		let value = |i: usize, len: usize| vec![i as u8 ^ 0x5A; len];

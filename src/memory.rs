@@ -108,6 +108,42 @@ impl MemoryController {
 
 pub type SharedMemoryController = Arc<MemoryController>;
 
+/// Tunes the process allocator so the engine's cross-thread buffer handoff
+/// (writer threads allocate key/value payloads, the commit flusher moves them
+/// into memtables, and the background flush threads free them) does not inflate
+/// resident memory through many retained glibc malloc arenas.
+///
+/// The memtable budget itself is enforced per table and by the stall
+/// controller; this only keeps the allocator from retaining fragmented,
+/// per-thread heaps far beyond the live budget. It is a no-op off Linux/glibc
+/// and when `MALLOC_ARENA_MAX` is already set in the environment.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) fn tune_allocator_arenas() {
+	use std::sync::Once;
+	static TUNE: Once = Once::new();
+	TUNE.call_once(|| {
+		if std::env::var_os("MALLOC_ARENA_MAX").is_some() {
+			return;
+		}
+		// `M_ARENA_MAX` in glibc's <malloc.h> (the mallopt option code; -8 on
+		// glibc 2.39). Limiting arenas to two keeps producer/consumer frees
+		// reusable instead of parking them in a distinct arena per worker.
+		const M_ARENA_MAX: i32 = -8;
+		extern "C" {
+			fn mallopt(param: i32, value: i32) -> i32;
+		}
+		// SAFETY: `mallopt` is a libc function linked into every Linux glibc
+		// binary; the option code and the arena count are valid.
+		unsafe {
+			mallopt(M_ARENA_MAX, 2);
+		}
+	});
+}
+
+/// No-op on platforms without the glibc arena tunable.
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+pub(crate) fn tune_allocator_arenas() {}
+
 #[cfg(test)]
 mod tests {
 	use super::*;

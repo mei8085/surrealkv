@@ -12,10 +12,7 @@ use crate::compaction::compactor::{CompactionOptions, Compactor};
 use crate::compaction::CompactionStrategy;
 use crate::error::{BackgroundErrorHandler, Result};
 use crate::levels::{
-	check_manifest_before_open,
-	write_manifest_to_disk,
-	LevelManifest,
-	ManifestChangeSet,
+	check_manifest_before_open, write_manifest_to_disk, LevelManifest, ManifestChangeSet,
 };
 use crate::lockfile::LockFile;
 use crate::memtable::{ImmutableEntry, ImmutableMemtables, MemTable};
@@ -28,14 +25,7 @@ use crate::vlog::{VLog, ValueLocation};
 use crate::wal::recovery::{repair_corrupted_wal_segment, replay_wal};
 use crate::wal::{self, cleanup_old_segments, Wal, WalManager};
 use crate::{
-	Comparator,
-	Error,
-	FilterPolicy,
-	Key,
-	LSMIterator,
-	Options,
-	VLogChecksumLevel,
-	Value,
+	Comparator, Error, FilterPolicy, Key, LSMIterator, Options, VLogChecksumLevel, Value,
 	WalRecoveryMode,
 };
 
@@ -228,6 +218,10 @@ pub(crate) type FlushHook = Arc<dyn Fn(u64) -> Result<()> + Send + Sync>;
 impl CoreInner {
 	/// Creates a new LSM tree core instance
 	pub(crate) fn new(opts: Arc<Options>) -> Result<Self> {
+		// Keep glibc arena retention bounded for the write/flush thread handoff
+		// before any allocation the engine makes.
+		crate::memory::tune_allocator_arenas();
+
 		// Acquire database lock to prevent multiple processes from opening the same
 		// database
 		let mut lockfile = LockFile::new(&opts.path);
@@ -430,7 +424,8 @@ impl CoreInner {
 		// added to the manifest, and conflict detection uses the in-memory oracle
 		// (independent of memtables), so dropping this Arc is safe.
 		memtable_lock.remove(table_id);
-		self.memory_controller.set_immutable_memtable_bytes(memtable_lock.total_size());
+		self.memory_controller
+			.set_immutable_memtable_bytes(memtable_lock.total_accounted_bytes() as usize);
 		drop(memtable);
 
 		tracing::debug!(
@@ -738,9 +733,12 @@ impl CoreInner {
 		let mut immutable_memtables = self.immutable_memtables.write()?;
 		immutable_memtables.add(table_id, flushed_wal_number, Arc::clone(&flushed_memtable));
 
-		// Update global memory accounting
+		// Update global memory accounting. The new active table is empty, and the
+		// queued tables are accounted by their budget charge, which includes the
+		// key/value payloads living outside the artmap arena.
 		self.memory_controller.set_active_memtable_bytes(0);
-		self.memory_controller.set_immutable_memtable_bytes(immutable_memtables.total_size());
+		self.memory_controller
+			.set_immutable_memtable_bytes(immutable_memtables.total_accounted_bytes() as usize);
 
 		// Release locks
 		drop(active_memtable);
@@ -1346,8 +1344,18 @@ impl CompactionOperations for CoreInner {
 
 impl WriteStallCountProvider for CoreInner {
 	fn get_stall_counts(&self) -> StallCounts {
+		// The count helper takes and releases the queue lock on its own; read the
+		// byte backlog separately so no queue guard is held across the manifest
+		// read `l0_file_count` takes.
+		let immutable_memtable_bytes = match self.immutable_memtables.read() {
+			Ok(imm) => imm.total_accounted_bytes(),
+			// A poisoned lock means a thread panicked while updating the queue;
+			// report no byte backlog rather than panicking the stall path.
+			Err(_) => 0,
+		};
 		StallCounts {
 			immutable_memtables: self.immutable_count(),
+			immutable_memtable_bytes,
 			l0_files: self.l0_file_count(),
 		}
 	}
@@ -1562,9 +1570,13 @@ impl Core {
 
 		let inner = Arc::new(CoreInner::new(Arc::clone(&opts))?);
 
-		// Create the write stall controller with the provider and thresholds
+		// Create the write stall controller with the provider and thresholds.
+		// The byte dimension composes the configured memtable quota with the
+		// count stall threshold, so the queued memtable backlog is bounded in
+		// bytes as well as in number of tables.
 		let thresholds =
-			StallThresholds::new(opts.memtable_stall_threshold, opts.l0_stall_threshold);
+			StallThresholds::new(opts.memtable_stall_threshold, opts.l0_stall_threshold)
+				.with_memtable_quota(opts.max_memtable_size);
 		let write_stall = Arc::new(crate::stall::WriteStallController::new(
 			Arc::clone(&inner) as Arc<dyn WriteStallCountProvider>,
 			thresholds,

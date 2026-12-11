@@ -51,12 +51,7 @@ pub use sstable::ribbon::RibbonFilter;
 
 use crate::clock::{DefaultLogicalClock, LogicalClock};
 pub use crate::error::{
-	BackgroundError,
-	BackgroundErrorHandler,
-	BackgroundErrorReason,
-	Error,
-	ErrorSeverity,
-	Result,
+	BackgroundError, BackgroundErrorHandler, BackgroundErrorReason, Error, ErrorSeverity, Result,
 	WriteStallReason,
 };
 pub use crate::lsm::{Tree, TreeBuilder};
@@ -64,12 +59,7 @@ pub use crate::stall::WriteStallInfo;
 #[doc(hidden)]
 pub use crate::tde::{BlockCipher, CipherSuite, KeyManager, SoftwareKeyManager};
 pub use crate::transaction::{
-	Durability,
-	HistoryOptions,
-	Mode,
-	ReadOptions,
-	Transaction,
-	WriteOptions,
+	Durability, HistoryOptions, Mode, ReadOptions, Transaction, WriteOptions,
 };
 
 /// An optimised trait for converting values to bytes only when needed
@@ -215,6 +205,11 @@ pub struct Options {
 	pub(crate) block_cache: Arc<cache::BlockCache>,
 	pub path: PathBuf,
 	pub level_count: u8,
+	/// Memtable budget in bytes: the active table rotates when its charged
+	/// logical key/value payload reaches it, and the queued memtable byte
+	/// backlog is stalled at `memtable_stall_threshold * this`. Also used as the
+	/// artmap arena capacity (structural bytes only; payloads are heap-allocated
+	/// outside the arena and are accounted separately).
 	pub max_memtable_size: usize,
 	pub index_partition_size: usize,
 
@@ -448,6 +443,18 @@ impl Options {
 		self
 	}
 
+	/// Sets the memtable budget in bytes.
+	///
+	/// The active memtable rotates to the immutable queue once the logical
+	/// key/value payload charged to it reaches this size (the charge includes
+	/// the key and value bytes whose heap allocations live outside the artmap
+	/// arena, so large values are counted even though the arena's structural
+	/// footprint stays small). Each queued memtable is bounded by the same
+	/// budget, and the write-stall controller additionally backpressures when
+	/// the queued byte backlog reaches `memtable_stall_threshold` times this
+	/// value (in addition to the existing memtable count threshold).
+	///
+	/// Default: 100 MiB.
 	pub const fn with_max_memtable_size(mut self, value: usize) -> Self {
 		self.max_memtable_size = value;
 		self

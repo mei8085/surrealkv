@@ -255,10 +255,7 @@ mod tests {
 	use crate::error::{BackgroundErrorHandler, Result};
 	use crate::lsm::CompactionOperations;
 	use crate::stall::{
-		StallCounts,
-		StallThresholds,
-		WriteStallController,
-		WriteStallCountProvider,
+		StallCounts, StallThresholds, WriteStallController, WriteStallCountProvider,
 	};
 	use crate::task::TaskManager;
 	use crate::{Error, Options};
@@ -269,6 +266,7 @@ mod tests {
 		fn get_stall_counts(&self) -> StallCounts {
 			StallCounts {
 				immutable_memtables: 0,
+				immutable_memtable_bytes: 0,
 				l0_files: 0,
 			}
 		}
@@ -848,6 +846,7 @@ mod tests {
 		fn get_stall_counts(&self) -> StallCounts {
 			StallCounts {
 				immutable_memtables: 0,
+				immutable_memtable_bytes: 0,
 				l0_files: self.l0_files,
 			}
 		}

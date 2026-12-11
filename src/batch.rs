@@ -1,10 +1,6 @@
 use crate::error::{Error, Result};
 use crate::varint::{
-	decode_varint_u32,
-	decode_varint_u64,
-	put_varint_u32,
-	put_varint_u64,
-	varint_len_u64,
+	decode_varint_u32, decode_varint_u64, put_varint_u32, put_varint_u64, varint_len_u64,
 };
 use crate::vlog::{ValuePointer, VALUE_POINTER_SIZE};
 use crate::{InternalKeyKind, Key, Value};
@@ -231,6 +227,23 @@ impl Batch {
 		self.entries
 			.iter()
 			.map(|e| max_entry_bytes(e.key.len(), e.value.as_ref().map_or(0, |v| v.len())))
+			.sum()
+	}
+
+	/// The logical payload bytes this batch owns in a memtable: the user keys and
+	/// the encoded values moved into the map (including the two-byte value-location
+	/// wrapper added before apply).
+	///
+	/// The artmap arena stores only structural nodes and the `Vec` handles; these
+	/// key/value bytes are separate heap allocations, so this is the measure that
+	/// makes `Options::max_memtable_size` bound the data a memtable holds. The
+	/// arena's own structural ceiling is enforced separately by
+	/// [`crate::memtable::MemTable::try_reserve`] with the worst-case
+	/// [`Self::memtable_size_estimate`].
+	pub(crate) fn logical_memtable_bytes(&self) -> u64 {
+		self.entries
+			.iter()
+			.map(|e| e.key.len() as u64 + e.value.as_ref().map_or(0u64, |v| v.len() as u64))
 			.sum()
 	}
 

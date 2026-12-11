@@ -16,20 +16,8 @@ use test_log::test;
 
 use super::collect_transaction_all;
 use super::manifest_write_failure_tests::{
-	copy_dir_all,
-	count_attempts,
-	flush_in_background,
-	immutables,
-	manifest_path,
-	park_attempt,
-	table_ids,
-	temp_files,
-	wait_until,
-	Contents,
-	Healed,
-	GRACE,
-	REACHED,
-	STUCK,
+	copy_dir_all, count_attempts, flush_in_background, immutables, manifest_path, park_attempt,
+	table_ids, temp_files, wait_until, Contents, Healed, GRACE, REACHED, STUCK,
 };
 use crate::error::{BackgroundErrorReason, ErrorSeverity, Result};
 use crate::levels::{fail_replacements, heal_replacements, ReplaceFailure};
@@ -140,8 +128,11 @@ async fn concurrent_committers_ride_out_transient_manifest_failures() {
 	let manifest = manifest_path(&tree);
 	let _healed = Healed(manifest.clone());
 
-	// The first flush gets through; the next three manifest writes fail.
-	fail_replacements(&manifest, ReplaceFailure::BeforeRename, 1, 3);
+	// The first three manifest writes fail and the retry then succeeds. The
+	// payload-aware memtable budget rotates the 64 KiB table deterministically,
+	// so the background flush reaches these failures and consumes the failpoint
+	// (and its retries) before the queue-drain wait returns.
+	fail_replacements(&manifest, ReplaceFailure::BeforeRename, 0, 3);
 
 	let mut tasks = Vec::new();
 	for t in 0..4usize {

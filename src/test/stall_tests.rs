@@ -9,11 +9,7 @@ use tokio::time;
 
 use crate::error::WriteStallReason;
 use crate::stall::{
-	StallCounts,
-	StallThresholds,
-	WriteStallController,
-	WriteStallCountProvider,
-	WriteStallInfo,
+	StallCounts, StallThresholds, WriteStallController, WriteStallCountProvider, WriteStallInfo,
 };
 use crate::{Error, Tree, TreeBuilder};
 
@@ -21,6 +17,7 @@ use crate::{Error, Tree, TreeBuilder};
 
 struct MockStallCountProvider {
 	immutable_count: AtomicUsize,
+	immutable_bytes: std::sync::atomic::AtomicU64,
 	l0_count: AtomicUsize,
 }
 
@@ -28,6 +25,7 @@ impl MockStallCountProvider {
 	fn new(immutable: usize, l0: usize) -> Self {
 		Self {
 			immutable_count: AtomicUsize::new(immutable),
+			immutable_bytes: std::sync::atomic::AtomicU64::new(0),
 			l0_count: AtomicUsize::new(l0),
 		}
 	}
@@ -42,6 +40,7 @@ impl WriteStallCountProvider for MockStallCountProvider {
 	fn get_stall_counts(&self) -> StallCounts {
 		StallCounts {
 			immutable_memtables: self.immutable_count.load(Ordering::Acquire),
+			immutable_memtable_bytes: self.immutable_bytes.load(Ordering::Acquire),
 			l0_files: self.l0_count.load(Ordering::Acquire),
 		}
 	}

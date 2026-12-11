@@ -21,13 +21,7 @@ use crate::sstable::table::{Table, TableWriter};
 use crate::vfs::File;
 use crate::vlog::{VLog, ValueLocation, ValuePointer};
 use crate::{
-	InternalKey,
-	InternalKeyKind,
-	InternalKeyRef,
-	Key,
-	LSMIterator,
-	Options,
-	Value,
+	InternalKey, InternalKeyKind, InternalKeyRef, Key, LSMIterator, Options, Value,
 	INTERNAL_KEY_SEQ_NUM_MAX,
 };
 
@@ -73,9 +67,12 @@ impl ImmutableMemtables {
 		self.0.iter()
 	}
 
-	/// Returns the total memory size of all immutable memtables.
-	pub(crate) fn total_size(&self) -> usize {
-		self.0.iter().map(|e| e.memtable.size()).sum()
+	/// Returns the total budget-charged logical payload bytes of all immutable
+	/// memtables (keys and encoded values, whose payloads live outside the
+	/// artmap arena). This is the byte backlog the write-stall controller
+	/// enforces against `memtable_stall_threshold * max_memtable_size`.
+	pub(crate) fn total_accounted_bytes(&self) -> u64 {
+		self.0.iter().map(|e| e.memtable.charged_bytes()).sum()
 	}
 
 	pub(crate) fn is_empty(&self) -> bool {
@@ -120,6 +117,23 @@ pub(crate) struct MemTable {
 	/// to ensure batch-atomic insertion: a batch either fits entirely (reservation
 	/// succeeds) or the memtable is left unchanged (reservation fails with ArenaFull).
 	reserved: AtomicU64,
+	/// The configured memtable budget in bytes (`Options::max_memtable_size`),
+	/// the same value the artmap arena was created with. The arena only holds
+	/// the map's structural nodes and the `Vec` handles of keys and values; the
+	/// key/value payload bytes themselves are separate heap allocations, so the
+	/// arena cursor alone cannot enforce this budget for tables of large values.
+	/// `budget_can_fit` compares the durable [`MemTable::charged_bytes`] against
+	/// this limit to decide rotation.
+	budget_limit: u64,
+	/// Bytes of logical key/value payload charged to this memtable for batches
+	/// already applied (`Batch::logical_memtable_bytes`: user keys plus the
+	/// encoded values whose heap allocations live outside the artmap arena).
+	/// Monotonic for the life of the table; unlike [`MemTable::reserved`] it is
+	/// not released after a batch. This is the accounting that makes
+	/// `max_memtable_size` bound the data a memtable owns; the arena's structural
+	/// footprint is bounded separately by its fixed capacity and the worst-case
+	/// reservation.
+	charged_bytes: AtomicU64,
 	/// Tracked range tombstones: (start_key, end_key, seq_num)
 	pub(crate) range_deletions: parking_lot::RwLock<Vec<(Key, Key, u64)>>,
 	pub(crate) has_range_deletions: std::sync::atomic::AtomicBool,
@@ -155,6 +169,8 @@ impl MemTable {
 			wal_number: AtomicU64::new(0),
 			min_vlog_file_id: AtomicU32::new(u32::MAX),
 			reserved: AtomicU64::new(0),
+			budget_limit: arena_capacity as u64,
+			charged_bytes: AtomicU64::new(0),
 			range_deletions: parking_lot::RwLock::new(Vec::new()),
 			has_range_deletions: std::sync::atomic::AtomicBool::new(false),
 		}
@@ -285,6 +301,33 @@ impl MemTable {
 		self.reserved.fetch_sub(bytes, Ordering::AcqRel);
 	}
 
+	/// Logical key/value payload bytes charged to this memtable by the batches
+	/// already applied.
+	///
+	/// The charge is the batches' key and encoded-value lengths, whose payloads
+	/// live in heap allocations outside the artmap arena. It is the durable
+	/// counterpart of the transient arena reservation and the measure the
+	/// rotation budget is compared against.
+	pub(crate) fn charged_bytes(&self) -> u64 {
+		self.charged_bytes.load(Ordering::Acquire)
+	}
+
+	/// Whether a batch whose logical key/value payload is `bytes` would still
+	/// keep this table within its configured budget.
+	///
+	/// The check is against the durable charge of applied batches, not the arena
+	/// cursor: the arena counts only structural nodes and would stay far below
+	/// `max_memtable_size` for tables of large values while the value payloads
+	/// themselves already consume the budget.
+	pub(crate) fn budget_can_fit(&self, bytes: u64) -> bool {
+		self.charged_bytes.load(Ordering::Acquire).saturating_add(bytes) <= self.budget_limit
+	}
+
+	/// Charges `bytes` to the table's durable budget after a batch was applied.
+	fn charge_budget(&self, bytes: u64) {
+		self.charged_bytes.fetch_add(bytes, Ordering::AcqRel);
+	}
+
 	/// Applies a batch of operations to the memtable **atomically**.
 	///
 	/// Returns `Err(ArenaFull)` if the batch will not fit; in that case the
@@ -307,6 +350,7 @@ impl MemTable {
 		self.note_vlog_pointers(batch);
 		let highest_seq_num = self.apply_batch_to_memtable(batch)?;
 		self.update_latest_sequence_number(highest_seq_num);
+		self.charge_budget(batch.logical_memtable_bytes());
 		Ok(())
 	}
 
@@ -326,6 +370,9 @@ impl MemTable {
 			memtable: self,
 			bytes: needed,
 		};
+		// The durable budget charge is the logical payload the batch owns; compute
+		// it before the entries' keys and values are moved into the arena nodes.
+		let budget_bytes = batch.logical_memtable_bytes();
 		self.note_vlog_pointers(batch);
 		let start_seq_num = batch.starting_seq_num;
 		for (i, entry) in batch.entries.iter_mut().enumerate() {
@@ -353,6 +400,7 @@ impl MemTable {
 			}
 		}
 		self.update_latest_sequence_number(batch.get_highest_seq_num());
+		self.charge_budget(budget_bytes);
 		Ok(())
 	}
 
